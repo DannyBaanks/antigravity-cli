@@ -316,10 +316,7 @@ def cmd_wake_stub(args: argparse.Namespace) -> int:
             if cid in reg:
                 del reg[cid]
                 _sessions.save_hibernated_registry(reg)
-            boot_prompt = (
-                f"Contexto compactado de la sesión '{title}' ({cid[:8]}). "
-                f"Lee primero `{hfile}` para retomar el estado exacto sin gastar tokens de historial y confirma que estás listo."
-            )
+            boot_prompt = _compact.build_handoff_boot_prompt(title, cid, hfile)
             return _accounts.exec_agy_optimized(["-i", boot_prompt], cwd=cwd, preview_conv=cid, preview_title=title)
         time.sleep(2.0)
         return cmd_wake_stub(args)

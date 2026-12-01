@@ -743,6 +743,60 @@ class CompactionAuditTests(_AuditTempMixin, unittest.TestCase):
         self.assertIn("~262,807", msg)
         self.assertIn("~262,807 tokens", hfile.read_text(encoding="utf-8"))
 
+    # ------------------------------------------------------------------
+    # Explicit local handoff protocol (anti-prompt-injection false positives)
+    # ------------------------------------------------------------------
+    def test_handoff_boot_prompt_is_explicit_and_avoids_injection_triggers(self) -> None:
+        hfile = self.root / "compacted" / "deadbeef_handoff.md"
+        prompt = cp.build_handoff_boot_prompt(
+            "Decimalbolge RSA 2048",
+            "deadbeef-0000-0000-0000-000000000000",
+            hfile,
+            resume_prompt="revisa montgomery y karatsuba",
+            queued_clause="Mensajes de Danny que llegaron mientras se compactaba: hola",
+        )
+        self.assertTrue(prompt.startswith("[agy-dash:handoff]"))
+        self.assertIn(str(hfile), prompt)
+        self.assertIn("Petición actual del usuario:\nrevisa montgomery y karatsuba", prompt)
+        self.assertIn("Mensajes de Danny que llegaron mientras se compactaba: hola", prompt)
+        for red_flag in ("Ejecuta ÚNICAMENTE", "continúa inmediatamente", "agy_handoff_context"):
+            self.assertNotIn(red_flag, prompt)
+
+        prompt_no_resume = cp.build_handoff_boot_prompt("Solo contexto", "deadbeef-0000", hfile)
+        self.assertTrue(prompt_no_resume.startswith("[agy-dash:handoff]"))
+        self.assertNotIn("Petición actual del usuario:", prompt_no_resume)
+        self.assertIn("listo para continuar", prompt_no_resume)
+
+    def test_system_prompt_and_vault_header_are_descriptive_and_parseable(self) -> None:
+        self.assertIn("PENDIENTES AL MOMENTO DE COMPACTAR (SOLO CONTEXTO)", cp.SYSTEM_PROMPT)
+        self.assertIn("NO escribas órdenes imperativas", cp.SYSTEM_PROMPT)
+        self.assertNotIn("SIGUIENTE PASO ACCIONABLE INMEDIATO", cp.SYSTEM_PROMPT)
+
+        cid = "dddddddd-0000-0000-0000-000000000013"
+        self._write_transcript(cid, [{"type": "USER_INPUT", "status": "DONE", "content": "hola"}])
+        sess = sessions.AgySession(cid, "Header Check", "", 1, "", str(self.root), "", False)
+        ok, msg, hfile = cp.compact_conversation_with_nvapi(sess, opener=_mock_nvapi_opener())
+        self.assertTrue(ok, msg)
+        text = hfile.read_text(encoding="utf-8")
+        self.assertIn("- **Tipo:** Resumen descriptivo de continuidad generado localmente por agy-dash", text)
+        meta = cp.parse_handoff_metadata(hfile)
+        self.assertEqual(meta["conv_id"], cid)
+        self.assertEqual(meta["title"], "Header Check")
+        self.assertEqual(meta["model"], "nvidia/nemotron-3-ultra-550b-a55b")
+        self.assertEqual(meta["workspace"], str(self.root))
+
+    def test_ensure_handoff_rule_installs_and_is_idempotent(self) -> None:
+        gmd = self.root / "GEMINI.md"
+        gmd.write_text("# Existing rules\n", encoding="utf-8")
+        self.assertTrue(cp.ensure_handoff_rule(gmd))
+        content = gmd.read_text(encoding="utf-8")
+        self.assertIn(cp.HANDOFF_RULE_BEGIN, content)
+        self.assertIn("[agy-dash:handoff]", content)
+        self.assertIn(cp.HANDOFF_RULE_END, content)
+        # Second call is a no-op
+        self.assertFalse(cp.ensure_handoff_rule(gmd))
+        self.assertEqual(content.count(cp.HANDOFF_RULE_BEGIN), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
