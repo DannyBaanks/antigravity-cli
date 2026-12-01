@@ -244,8 +244,10 @@ class LastUserInputPayloadTests(unittest.TestCase):
     def test_payload_last_user_input_wins_over_transcript(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             hb = Path(td) / "hb"
+            comp = Path(td) / "compacted"
             spawned = []
-            with mock.patch.object(ac._paths, "HEARTBEATS_DIR", hb):
+            with mock.patch.object(ac._paths, "HEARTBEATS_DIR", hb), \
+                 mock.patch.object(ac._paths, "COMPACTED_DIR", comp):
                 out = ac.decide(
                     {"conversationId": "c9", "invocationNum": 0, "lastUserInput": "/compactnvidia sigue con X",
                      "transcriptPath": str(Path(td) / "missing.jsonl")},
@@ -319,6 +321,7 @@ class InPlaceRelaunchTests(unittest.TestCase):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         self.root = Path(td.name)
+        (self.root / "h.md").write_text("# Handoff fixture\n", encoding="utf-8")
         for name, val in (("COMPACTED_DIR", self.root / "compacted"), ("SELF_PATH", self.root / "agy_dashboard.py")):
             pt = mock.patch.object(cp._paths, name, val)
             pt.start()

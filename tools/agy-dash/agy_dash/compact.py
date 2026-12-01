@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from . import accounts as _accounts
+from . import compact_state as _state
 from . import paths as _paths
 from . import procs as _procs
 from . import sessions as _sessions
@@ -166,17 +167,21 @@ def build_compaction_digest(
     max_chars: int = 44000,
     *,
     shells: str = "",
+    snapshot_bytes: bytes | None = None,
 ) -> tuple[str, int]:
     """Extract high-signal user requests, tool actions, and recent turns from transcript.jsonl."""
-    tpath = _sessions.transcript_path_for(conv_id)
     shells_section = f"## SHELLS EN 2º PLANO\n{shells}\n\n" if shells.strip() else ""
-    if not tpath.is_file():
-        return (f"Título: {title}\nWorkspace: {workspace}\n{shells_section}(Sin transcript.jsonl local)", 0)
+    if snapshot_bytes is not None:
+        raw_bytes = snapshot_bytes
+    else:
+        tpath = _sessions.transcript_path_for(conv_id)
+        if not tpath.is_file():
+            return (f"Título: {title}\nWorkspace: {workspace}\n{shells_section}(Sin transcript.jsonl local)", 0)
 
-    try:
-        raw_bytes = tpath.read_bytes()
-    except OSError:
-        return (f"Título: {title}\nWorkspace: {workspace}\n{shells_section}", 0)
+        try:
+            raw_bytes = tpath.read_bytes()
+        except OSError:
+            return (f"Título: {title}\nWorkspace: {workspace}\n{shells_section}", 0)
 
     lines = [l for l in raw_bytes.decode("utf-8", errors="replace").splitlines() if l.strip().startswith("{")]
     user_prompts: list[str] = []
@@ -343,6 +348,7 @@ def compact_conversation_with_nvapi(
     cfg_path: Path | None = None,
     handoffs_dir: Path | None = None,
     opener=None,
+    snapshot_bytes: bytes | None = None,
 ) -> tuple[bool, str, Path | None]:
     """Send conversation digest to NVIDIA NIM (Nemotron) and write a compact continuation handoff."""
     cfg = load_nvapi_config(config_path=cfg_path or config_path)
@@ -355,10 +361,29 @@ def compact_conversation_with_nvapi(
         )
 
     shells_block = _shells_now(session.conversation_id, session)
-    digest, orig_bytes = build_compaction_digest(
-        session.conversation_id, session.title, session.workspace, shells=shells_block
-    )
-    orig_tokens = max(session.step_count * 140, orig_bytes // 4)
+    if snapshot_bytes is not None:
+        digest, orig_bytes = build_compaction_digest(
+            session.conversation_id,
+            session.title,
+            session.workspace,
+            shells=shells_block,
+            snapshot_bytes=snapshot_bytes,
+        )
+    else:
+        digest, orig_bytes = build_compaction_digest(
+            session.conversation_id,
+            session.title,
+            session.workspace,
+            shells=shells_block,
+        )
+    # Match the trigger's real API context measurement (PLANNER_RESPONSE input+cache+output) when
+    # available, falling back to bytes/4 heuristic (parity with claude-dash/compact.py:371).
+    metrics = measure_session_context(session.conversation_id, step_count=session.step_count)
+    bytes_est = max(session.step_count * 140, orig_bytes // 4)
+    if metrics.get("source") == "transcript_usage" and int(metrics.get("used_tokens") or 0) > 0:
+        orig_tokens = int(metrics["used_tokens"])
+    else:
+        orig_tokens = bytes_est
     base_url = cfg["base_url"]
     if not _nvapi_url_ok(base_url):
         return (
@@ -464,11 +489,11 @@ def compact_conversation_with_nvapi(
         if shells_block.strip()
         else ""
     )
-    handoff_file.write_text(header + summary_text + shells_footer + "\n", encoding="utf-8")
-    try:
-        os.chmod(handoff_file, 0o600)
-    except OSError:
-        pass
+    _paths.atomic_write_text(
+        handoff_file,
+        header + summary_text + shells_footer + "\n",
+        mode=0o600,
+    )
     adopt_topic(session, topic)
     return (
         True,
@@ -816,6 +841,13 @@ def await_pane_alive(target: str, timeout_s: float = RELAUNCH_WAIT_S, poll_s: fl
         sleep(poll_s)
 
 
+def _tmux_target_ref(win_ref: str) -> str:
+    """Format a tmux target: preserve immutable `@N` / `%M`, qualify numeric indices with session."""
+    if win_ref.startswith(("@", "%")) or ":" in win_ref:
+        return win_ref
+    return f"{_paths.TMUX_SESSION}:{win_ref}"
+
+
 def interrupt_cut_turn(conv_id: str, win_idx: str, *, settle_s: float = 1.0, tmux=None, sleep=time.sleep,
                        is_active=None) -> bool:
     """Press Esc in the tab whose turn the PreInvocation hook just cut.
@@ -827,7 +859,7 @@ def interrupt_cut_turn(conv_id: str, win_idx: str, *, settle_s: float = 1.0, tmu
     if not win_idx:
         return False
     run = tmux or _tmuxctl.tmux_cmd
-    target = f"{_paths.TMUX_SESSION}:{win_idx}"
+    target = _tmux_target_ref(win_idx)
     sleep(settle_s)
     cp = run("display-message", "-p", "-t", target, "#{@agy_conv_id}", capture=True)
     bound = (getattr(cp, "stdout", "") or "").strip()
@@ -842,6 +874,18 @@ def interrupt_cut_turn(conv_id: str, win_idx: str, *, settle_s: float = 1.0, tmu
         return False
     run("send-keys", "-t", target, "Escape")
     return True
+
+
+def _peek_queued_clause(conv_id: str) -> tuple[str, list[str]]:
+    """Build pending-messages clause WITHOUT deleting them; returns (clause, message_ids)."""
+    from . import autocompact as _autocompact
+    items = _autocompact.peek_queue(conv_id)
+    if not items:
+        return "", []
+    selected = items[-10:]
+    clause_items = " | ".join(str(q["text"]).replace("\n", " ")[:600] for q in selected)
+    mids = [str(q["id"]) for q in items]
+    return f" Mensajes de Danny que llegaron mientras se compactaba (atiéndelos en orden): {clause_items}", mids
 
 
 def _queued_clause(conv_id: str) -> str:
@@ -859,17 +903,64 @@ def respawn_compacted_session_in_place(
     *,
     resume_prompt: str = "",
     win_idx: str | None = None,
+    win_id: str | None = None,
+    pane_id: str | None = None,
+    expected_agy_pid: int = 0,
+    expected_agy_start_ticks: int = 0,
+    op_id: str = "",
+    terminate_old: bool = False,
     verify=None,
 ) -> str:
-    """Replace the active session's tmux pane in-place with a lightweight Nemotron-compacted continuation."""
-    target_win = win_idx if win_idx is not None else _tmuxctl._find_tmux_window_by_conv(session.conversation_id)
-    if target_win is None:
+    """Replace the active session's tmux pane in-place with a lightweight Nemotron-compacted continuation.
+
+    Guarantees:
+    - Never targets active window implicitly: resolves immutable `@N` / `%M` or verifies `@agy_conv_id`
+      before touching any pane (refusing if ownership changed or target is ⚡DASH).
+    - Never consumes queued user messages until `respawn-pane` AND `await_pane_alive` both succeed.
+    - When `terminate_old=True` and `(expected_agy_pid, expected_agy_start_ticks)` are supplied,
+      terminates the old process with verified identity before respawning (never kills recycled PIDs).
+    - Clears stale `@agy_conv_id` on the respawned window so the new conversation UUID does not inherit
+      the compacted conversation's tag.
+    """
+    from . import autocompact as _autocompact
+
+    hf = Path(handoff_file)
+    if not hf.is_file() or hf.stat().st_size == 0:
+        return (
+            f"⚠ handoff no encontrado en disco ({handoff_file}); no se relanzó la sesión "
+            f"para preservar el contexto original."
+        )
+
+    target_ref: str | None = None
+    if win_id and str(win_id).startswith("@"):
+        target_ref = str(win_id)
+    elif pane_id and str(pane_id).startswith("%"):
+        target_ref = str(pane_id)
+    elif win_idx is not None:
+        target_ref = _tmux_target_ref(str(win_idx))
+    else:
+        resolved = _tmuxctl.resolve_session_window(
+            session.conversation_id,
+            expected_tty=session.proc.tty if session.proc else "",
+            expected_pid=session.proc.pid if session.proc else 0,
+        )
+        if resolved is not None:
+            target_ref = resolved.tmux_target
+            win_id = resolved.win_id
+            pane_id = resolved.pane_id
+        else:
+            legacy_idx = _tmuxctl._find_tmux_window_by_conv(session.conversation_id)
+            if legacy_idx is not None:
+                target_ref = _tmux_target_ref(legacy_idx)
+
+    if target_ref is None:
         # Outside the dash: opening a new tab while the original agy is still open elsewhere would
         # leave two sessions writing on the same work. Hand the user one line instead.
         cur = _sessions.refresh_session(session.conversation_id)
         if cur is not None and cur.proc is not None:
             return (f"🗜 handoff listo en el Baúl; agy sigue abierto fuera del dash. Ciérralo y corre: "
                     f"agy-dash self-compact {session.conversation_id[:8]} --respawn-only")
+
     self_path = _paths.SELF_PATH
     cwd = session.workspace if Path(session.workspace).is_dir() else str(Path.cwd())
     reg = _accounts.load_accounts_registry()
@@ -878,11 +969,12 @@ def respawn_compacted_session_in_place(
     tab_name = _tmuxctl._short_tab_title(session.title, prefix="🗜")
     _tmuxctl.remember_tab_title(tab_name, session.title)
 
+    queued_clause, queued_ids = _peek_queued_clause(session.conversation_id)
     cont_clause = (
         f" y continúa inmediatamente con: {resume_prompt.strip()}"
         if resume_prompt.strip()
         else " y confirma que estás listo para continuar."
-    ) + _queued_clause(session.conversation_id) + _sandbox_clause(session.conversation_id)
+    ) + queued_clause + _sandbox_clause(session.conversation_id)
     boot_prompt = (
         f"Contexto compactado con NVIDIA Nemotron 550B de tu sesión '{session.title}' ({session.conversation_id[:8]}). "
         f"Ejecuta ÚNICAMENTE una llamada a `agy_handoff_context` (o `isymcp(action='handoff.load', arguments={{'target': '{session.conversation_id[:8]}', 'workspace': '{cwd}'}})` — si aún no está cargada en este hub, lee `{handoff_file}`){cont_clause}"
@@ -893,20 +985,142 @@ def respawn_compacted_session_in_place(
         f"-- -i {_tmuxctl.sh_quote(boot_prompt)}"
     )
 
-    if target_win is not None:
-        target = f"{_paths.TMUX_SESSION}:{target_win}"
+    if target_ref is not None:
+        # Verify target window still belongs to this conversation right before touching it
+        ok_own, why_own, info_own = _tmuxctl.verify_window_ownership(
+            target_ref,
+            session.conversation_id,
+            expected_pane_id=pane_id or "",
+            allow_unbound=True,
+        )
+        if not ok_own:
+            _state.emit_event(
+                "relaunch_blocked_ownership",
+                session_id=session.conversation_id,
+                operation_id=op_id,
+                handoff_id=session.conversation_id[:8],
+                win_id=str(win_id or info_own.get("win_id") or ""),
+                pane_id=str(pane_id or info_own.get("pane_id") or ""),
+                reason=why_own,
+                outcome="blocked",
+                pending_messages=len(queued_ids),
+            )
+            return (
+                f"⚠ handoff listo en el Baúl, pero no se reemplazó la pestaña ({why_own}); "
+                f"corre: agy-dash self-compact {session.conversation_id[:8]} --respawn-only"
+            )
+
+        # Prefer immutable window_id if ownership probe returned one
+        if info_own.get("win_id", "").startswith("@") and not (win_idx is not None and not win_id):
+            target = info_own["win_id"]
+        else:
+            target = target_ref
+
+        kept_on_exit = False
+        if terminate_old and expected_agy_pid > 0:
+            ok_keep = _tmuxctl.keep_pane_on_exit(target, True)
+            if not ok_keep:
+                _state.emit_event(
+                    "relaunch_blocked_ownership",
+                    session_id=session.conversation_id,
+                    operation_id=op_id,
+                    handoff_id=session.conversation_id[:8],
+                    win_id=str(win_id or info_own.get("win_id") or ""),
+                    pane_id=str(pane_id or info_own.get("pane_id") or ""),
+                    reason="remain-on-exit falló (pestaña cerrada antes de cerrar agy)",
+                    outcome="blocked",
+                    pending_messages=len(queued_ids),
+                )
+                return (
+                    f"⚠ handoff listo en el Baúl, pero la pestaña {win_idx or target} ya no estaba disponible; "
+                    f"corre: agy-dash self-compact {session.conversation_id[:8]} --respawn-only"
+                )
+            kept_on_exit = True
+            old_proc = _procs.ProcMemInfo(pid=expected_agy_pid, start_ticks=expected_agy_start_ticks)
+            ok_term, why_term = _procs.terminate_verified(old_proc)
+            if not ok_term:
+                _tmuxctl.keep_pane_on_exit(target, False)
+                _state.emit_event(
+                    "relaunch_blocked_terminate",
+                    session_id=session.conversation_id,
+                    operation_id=op_id,
+                    handoff_id=session.conversation_id[:8],
+                    win_id=str(win_id or info_own.get("win_id") or ""),
+                    pane_id=str(pane_id or info_own.get("pane_id") or ""),
+                    pid=expected_agy_pid,
+                    generation=expected_agy_start_ticks,
+                    reason=why_term,
+                    outcome="blocked",
+                    pending_messages=len(queued_ids),
+                )
+                return (
+                    f"⚠ handoff listo en el Baúl, pero no se cerró el agy anterior ({why_term}); "
+                    f"corre: agy-dash self-compact {session.conversation_id[:8]} --respawn-only"
+                )
+
         _tmuxctl.tmux_cmd("rename-window", "-t", target, tab_name)
-        rp = _tmuxctl.tmux_cmd("respawn-pane", "-k", "-t", target, cmd)
+        respawn_args = ["respawn-pane", "-k", "-t", target]
+        if cwd and Path(cwd).is_dir():
+            respawn_args.extend(["-c", cwd])
+        rp = _tmuxctl.tmux_cmd(*respawn_args, cmd, capture=True)
         if getattr(rp, "returncode", 0) != 0:
-            return (f"⚠ handoff listo en el Baúl, pero tmux no pudo relanzar la pestaña {target_win}; "
+            if kept_on_exit:
+                _tmuxctl.keep_pane_on_exit(target, False)
+            rp_err = (getattr(rp, "stderr", "") or getattr(rp, "stdout", "") or "").strip()
+            detail = f" ({rp_err[:120]})" if rp_err else ""
+            return (f"⚠ handoff listo en el Baúl, pero tmux no pudo relanzar la pestaña {win_idx or target}{detail}; "
                     f"corre: agy-dash self-compact {session.conversation_id[:8]} --respawn-only")
+        # Clear stale @agy_conv_id so the new conversation UUID does not inherit the old session's tag
+        _tmuxctl.tmux_cmd("set-window-option", "-u", "-t", target, "@agy_conv_id")
         ok, why = (verify or await_pane_alive)(target)
         if not ok:
+            # Leave remain-on-exit on (if set) so the user can read why agy exited; keep queued msgs!
             return (f"⚠ handoff listo en el Baúl, pero {why}; "
                     f"corre: agy-dash self-compact {session.conversation_id[:8]} --respawn-only")
+        if kept_on_exit:
+            _tmuxctl.keep_pane_on_exit(target, False)
+        _state.emit_event(
+            "context_restoration_booted",
+            session_id=session.conversation_id,
+            operation_id=op_id,
+            handoff_id=session.conversation_id[:8],
+            win_id=str(win_id or info_own.get("win_id") or ""),
+            pane_id=str(pane_id or info_own.get("pane_id") or ""),
+            prev_state="RELAUNCHING",
+            new_state="RESTORING_CONTEXT",
+            reason="boot_prompt_dispatched",
+            outcome="ok",
+            pending_messages=len(queued_ids),
+        )
+        if queued_ids:
+            _autocompact.ack_queue(session.conversation_id, queued_ids)
+            _state.emit_event(
+                "pending_messages_delivered",
+                session_id=session.conversation_id,
+                operation_id=op_id,
+                handoff_id=session.conversation_id[:8],
+                win_id=str(win_id or info_own.get("win_id") or ""),
+                pane_id=str(pane_id or info_own.get("pane_id") or ""),
+                prev_state="RESTORING_CONTEXT",
+                new_state="DELIVERING_PENDING_MESSAGES",
+                reason=f"acked={len(queued_ids)}",
+                outcome="delivered",
+                pending_messages=0,
+            )
         return f"♻️ Sesión '{session.title}' compactada con Nemotron 550B y continuada in-place en pestaña `{tab_name}`."
 
-    _tmuxctl.tmux_cmd("new-window", "-t", _paths.TMUX_SESSION, "-n", tab_name, "-c", cwd, cmd)
+    cp_new = _tmuxctl.tmux_cmd("new-window", "-t", _paths.TMUX_SESSION, "-n", tab_name, "-c", cwd, cmd)
+    if getattr(cp_new, "returncode", 0) == 0 and queued_ids:
+        _autocompact.ack_queue(session.conversation_id, queued_ids)
+        _state.emit_event(
+            "pending_messages_delivered",
+            session_id=session.conversation_id,
+            operation_id=op_id,
+            handoff_id=session.conversation_id[:8],
+            reason=f"new_window_acked={len(queued_ids)}",
+            outcome="delivered",
+            pending_messages=0,
+        )
     return f"🚀 Sesión '{session.title}' compactada con Nemotron 550B en pestaña `{tab_name}`."
 
 

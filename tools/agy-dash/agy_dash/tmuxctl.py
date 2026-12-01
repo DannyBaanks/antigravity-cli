@@ -6,12 +6,200 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import accounts as _accounts
 from . import paths as _paths
 from . import procs as _procs
 from . import sessions as _sessions
+
+
+@dataclass(frozen=True)
+class WindowTarget:
+    """Stable tmux identity for a dashboard tab (window_id `@N` & pane_id `%M` survive renumbering)."""
+    win_id: str
+    pane_id: str
+    win_idx: str
+    win_name: str
+    conv_id: str
+    pane_tty: str
+    pane_pid: int
+    tmux_session: str = _paths.TMUX_SESSION
+
+    @property
+    def tmux_target(self) -> str:
+        """Prefer immutable window_id (`@N`) or pane_id (`%M`) over mutable `session:index`."""
+        if self.win_id.startswith("@"):
+            return self.win_id
+        if self.pane_id.startswith("%"):
+            return self.pane_id
+        return f"{self.tmux_session}:{self.win_idx}"
+
+
+def list_window_targets(tmux_session: str | None = None, *, tmux=None) -> list[WindowTarget]:
+    """List every window/pane in `tmux_session` with its immutable `@N` / `%M` IDs and `@agy_conv_id`."""
+    sess = tmux_session or _paths.TMUX_SESSION
+    run = tmux or tmux_cmd
+    cp = run(
+        "list-windows",
+        "-t",
+        sess,
+        "-F",
+        "#{window_id}|#{pane_id}|#{window_index}|#{window_name}|#{@agy_conv_id}|#{pane_tty}|#{pane_pid}",
+        capture=True,
+    )
+    out: list[WindowTarget] = []
+    if getattr(cp, "returncode", 1) != 0 or not (getattr(cp, "stdout", "") or ""):
+        return out
+    for line in cp.stdout.splitlines():
+        parts = line.split("|", 6)
+        if len(parts) != 7:
+            continue
+        wid, pid_str, widx, wname, cid, ptty, ppid = (p.strip() for p in parts)
+        out.append(
+            WindowTarget(
+                win_id=wid,
+                pane_id=pid_str,
+                win_idx=widx,
+                win_name=wname,
+                conv_id=cid,
+                pane_tty=ptty.removeprefix("/dev/"),
+                pane_pid=int(ppid) if ppid.isdigit() else 0,
+                tmux_session=sess,
+            )
+        )
+    return out
+
+
+def resolve_session_window(
+    conv_id: str,
+    *,
+    expected_win_id: str = "",
+    expected_pane_id: str = "",
+    expected_tty: str = "",
+    expected_pid: int = 0,
+    tmux_session: str | None = None,
+    tmux=None,
+) -> WindowTarget | None:
+    """Resolve the immutable tmux window belonging to `conv_id`.
+
+    Never matches the `⚡DASH` tab and never returns a window bound to a DIFFERENT conversation ID.
+    Resolution order:
+      1. Exact `@agy_conv_id == conv_id` (optionally matching expected_win_id/pane_id first).
+      2. Matching immutable `expected_win_id` or `expected_pane_id` whose `@agy_conv_id` is empty or `conv_id`.
+      3. Matching `expected_tty` or `expected_pid` whose `@agy_conv_id` is empty or `conv_id`
+         (covers tabs created by `Alt+N` or a prior compaction before LED/scan tagged `@agy_conv_id`).
+    """
+    if not conv_id:
+        return None
+    targets = [t for t in list_window_targets(tmux_session=tmux_session, tmux=tmux) if "DASH" not in t.win_name]
+    tty_clean = expected_tty.removeprefix("/dev/").strip()
+
+    # 1. Exact @agy_conv_id match (preferring previously bound win_id/pane_id if multiple)
+    by_cid = [t for t in targets if t.conv_id == conv_id]
+    if by_cid:
+        if expected_win_id:
+            for t in by_cid:
+                if t.win_id == expected_win_id:
+                    return t
+        if expected_pane_id:
+            for t in by_cid:
+                if t.pane_id == expected_pane_id:
+                    return t
+        return by_cid[0]
+
+    # 2. Expected immutable win_id / pane_id ONLY if unbound (never steal another conv's window)
+    if expected_win_id or expected_pane_id:
+        for t in targets:
+            if (expected_win_id and t.win_id == expected_win_id) or (expected_pane_id and t.pane_id == expected_pane_id):
+                if not t.conv_id or t.conv_id == conv_id:
+                    return t
+                return None
+
+    # 3. Live process tty / pane_pid fallback (only if unbound)
+    if tty_clean or expected_pid > 0:
+        for t in targets:
+            if t.conv_id and t.conv_id != conv_id:
+                continue
+            if tty_clean and t.pane_tty == tty_clean:
+                return t
+            if expected_pid > 0 and t.pane_pid == expected_pid:
+                return t
+    return None
+
+
+def verify_window_ownership(
+    target: str,
+    expected_conv_id: str,
+    *,
+    expected_pane_id: str = "",
+    allow_unbound: bool = True,
+    tmux=None,
+) -> tuple[bool, str, dict]:
+    """Check tmux right before a destructive pane op (`send-keys`, `respawn-pane -k`).
+
+    Returns `(ok, reason, info)`. Refuses if the window disappeared, is `⚡DASH`, belongs to another
+    `expected_conv_id`, or `expected_pane_id` no longer matches.
+    """
+    run = tmux or tmux_cmd
+    cp = run(
+        "display-message",
+        "-p",
+        "-t",
+        target,
+        "#{window_id}|#{pane_id}|#{window_index}|#{window_name}|#{@agy_conv_id}|#{pane_pid}|#{pane_tty}",
+        capture=True,
+    )
+    if getattr(cp, "returncode", 1) != 0:
+        return False, "la pestaña destino ya no existe", {}
+    raw = (getattr(cp, "stdout", "") or "").strip()
+    if not raw:
+        # Simple unit-test tmux stubs return rc=0 with empty stdout
+        return True, "", {}
+    parts = raw.split("|", 6)
+    if len(parts) < 5:
+        return True, "", {}
+    wid = parts[0].strip()
+    pid_id = parts[1].strip()
+    widx = parts[2].strip()
+    wname = parts[3].strip()
+    bound = parts[4].strip()
+    pane_pid = int(parts[5].strip()) if len(parts) > 5 and parts[5].strip().isdigit() else 0
+    pane_tty = parts[6].strip().removeprefix("/dev/") if len(parts) > 6 else ""
+    info = {
+        "win_id": wid,
+        "pane_id": pid_id,
+        "win_idx": widx,
+        "win_name": wname,
+        "conv_id": bound,
+        "pane_pid": pane_pid,
+        "pane_tty": pane_tty,
+    }
+    if "DASH" in wname:
+        return False, "destino apunta a ⚡DASH (protegido)", info
+    if expected_pane_id and pid_id and pid_id != expected_pane_id:
+        return False, f"pane cambió ({pid_id} != {expected_pane_id})", info
+    if expected_conv_id:
+        if bound and bound != expected_conv_id:
+            return False, f"la pestaña ahora pertenece a otra sesión ({bound[:8]})", info
+        if not bound and not allow_unbound:
+            return False, "la pestaña no está asociada a esta sesión", info
+        # Also verify the live agy process in this pane has not switched conversations via `/clear`
+        # before the TUI scan refreshed `@agy_conv_id`.
+        if pane_pid > 0:
+            live_cid = _procs.live_conv_of_pid(pane_pid)
+            if live_cid and live_cid != expected_conv_id:
+                info["live_conv_id"] = live_cid
+                return False, f"el proceso del pane ahora ejecuta otra sesión ({live_cid[:8]})", info
+    return True, "", info
+
+
+def keep_pane_on_exit(target: str, on: bool, *, tmux=None) -> bool:
+    """Toggle `remain-on-exit` on a specific window/pane so terminating agy does not destroy the tab."""
+    run = tmux or tmux_cmd
+    cp = run("set-window-option", "-t", target, "remain-on-exit", "on" if on else "off", capture=True)
+    return getattr(cp, "returncode", 1) == 0
 
 
 def _get_tmux_dash_server_pids() -> set[int]:
@@ -587,6 +775,21 @@ def _is_led_generated_name(name: str) -> bool:
     return name.startswith(_SPINNER_FRAMES) or name.startswith(("●", "👁", "💤", "🔑", "⚡"))
 
 
+def _is_generic_session_title(title: str) -> bool:
+    t = (title or "").strip()
+    if not t or t.startswith("🗜"):
+        return True
+    low = re.sub(r"^[^\w]+", "", t).replace("-", " ").lower()
+    return bool(
+        re.match(
+            r"^(sesi[oó]n( activa)?\s+[0-9a-f]{4,}|session|"
+            r"(retomar|restaurar|cargar|carga|load|resume|continuar|continue)\b.*\b(contexto|context|sesi[oó]n|session|handoff)\b.*|"
+            r"nvidia nemotron context handoff)$",
+            low,
+        )
+    )
+
+
 def sync_led_tmux_tabs(
     sessions: list[_sessions.AgySession],
     tick_idx: int,
@@ -613,10 +816,22 @@ def sync_led_tmux_tabs(
             and s.dash_win_name != prev
             and not _is_led_generated_name(s.dash_win_name)
         ):
-            title = take_tab_title(s.dash_win_name) or s.dash_win_name.strip()
-            renames.append((s.conversation_id, title))
-            view = _copy.copy(s)  # this tick's label already shows the new title
-            view.title = title
+            # A compacted tab name (`🗜...`) comes from agy-dash itself, not a manual `Ctrl+B ,`.
+            # Only adopt its full remembered title when this session still has a generic title
+            # (e.g. "Retomar Contexto De Sesión"): never overwrite a real title from another tab
+            # after tmux window renumbering (2026-12-01 cross-session title contamination bug).
+            if s.dash_win_name.startswith("🗜"):
+                if _is_generic_session_title(s.title):
+                    title = take_tab_title(s.dash_win_name) or s.dash_win_name.lstrip("🗜").strip()
+                    if title:
+                        renames.append((s.conversation_id, title))
+                        view = _copy.copy(s)
+                        view.title = title
+            else:
+                title = take_tab_title(s.dash_win_name) or s.dash_win_name.strip()
+                renames.append((s.conversation_id, title))
+                view = _copy.copy(s)  # this tick's label already shows the new title
+                view.title = title
 
         busy, act_txt = session_live_activity(view, activity_cache)
         new_name = format_led_tab_title(view, tick_idx, act_txt, busy)

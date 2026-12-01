@@ -123,8 +123,19 @@ def transcript_path_for(conv_id: str) -> Path:
 _TRANSCRIPT_BUSY_CACHE: dict[str, tuple[tuple[int, int], float, bool]] = {}
 
 
-def is_transcript_turn_active(conv_id: str, max_recent_sec: float = 45.0, *, now: float | None = None) -> bool:
-    """Return True if transcript.jsonl was written recently or its last step is an unfinished turn."""
+def is_transcript_turn_active(
+    conv_id: str,
+    max_recent_sec: float = 45.0,
+    *,
+    now: float | None = None,
+    ignored_cut_hashes: set[str] | None = None,
+) -> bool:
+    """Return True if transcript.jsonl was written recently or its last step is an unfinished turn.
+
+    When `ignored_cut_hashes` is supplied (by self-compact after a PreInvocation hook cut), a
+    trailing `USER_INPUT` whose normalized prompt matches a cut prompt is NOT treated as a 600s
+    active turn (a silent hook `terminate` writes `USER_INPUT` without a trailing `ERROR_MESSAGE`).
+    """
     tpath = transcript_path_for(conv_id)
     try:
         st = tpath.stat()
@@ -136,7 +147,7 @@ def is_transcript_turn_active(conv_id: str, max_recent_sec: float = 45.0, *, now
         return True
 
     sig = (st.st_mtime_ns, st.st_size)
-    cached = _TRANSCRIPT_BUSY_CACHE.get(conv_id)
+    cached = _TRANSCRIPT_BUSY_CACHE.get(conv_id) if not ignored_cut_hashes else None
     if cached and cached[0] == sig and (cur_now - cached[1]) < 15.0:
         return cached[2]
 
@@ -159,7 +170,18 @@ def is_transcript_turn_active(conv_id: str, max_recent_sec: float = 45.0, *, now
                 # Hook termination (e.g. autocompact) or SDK error ended the turn without a planner reply
                 busy = False
                 break
-            if stype in ("USER_INPUT", "GENERIC"):
+            if stype == "USER_INPUT":
+                if ignored_cut_hashes:
+                    from . import compact_state as _cstate
+                    raw_c = str(obj.get("content") or "")
+                    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_c, re.DOTALL)
+                    clean_c = (m.group(1) if m else raw_c).strip()
+                    if _cstate.prompt_hash(clean_c) in ignored_cut_hashes:
+                        busy = False
+                        break
+                busy = age_s <= 600.0
+                break
+            if stype == "GENERIC":
                 # Only treat recent (<600s) unfinished tool/user turns as active
                 busy = age_s <= 600.0
                 break
@@ -170,7 +192,8 @@ def is_transcript_turn_active(conv_id: str, max_recent_sec: float = 45.0, *, now
     except OSError:
         busy = False
 
-    _TRANSCRIPT_BUSY_CACHE[conv_id] = (sig, cur_now, busy)
+    if not ignored_cut_hashes:
+        _TRANSCRIPT_BUSY_CACHE[conv_id] = (sig, cur_now, busy)
     return busy
 
 
