@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Callable
 
 from . import compact as _compact
+from . import compact_state as _state
 from . import paths as _paths
+from . import procs as _procs
 
 
 _TRANSCRIPT_TAIL_BYTES = 256 * 1024
@@ -82,91 +84,84 @@ def _spawn_detached(argv: list[str]) -> subprocess.Popen:
 
 
 def running_file(conv_id: str) -> Path:
-    return _paths.COMPACTED_DIR / f".running_{conv_id}.json"
+    return _state.running_file(conv_id)
 
 
 def queue_file(conv_id: str) -> Path:
-    return _paths.COMPACTED_DIR / f".queued_{conv_id}.jsonl"
+    return _state.queue_file(conv_id)
 
 
-def _pid_runs_compaction(pid: int, conv_id: str, proc_root: Path = Path("/proc")) -> bool:
-    """The worker started for ``conv_id`` is still alive (its argv names the conversation)."""
-    try:
-        argv = (proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")
-    except OSError:
-        return False
-    joined = [a.decode("utf-8", "replace") for a in argv]
-    return "self-compact" in joined and conv_id in joined
+def _pid_runs_compaction(
+    pid: int,
+    conv_id: str,
+    proc_root: Path = Path("/proc"),
+    *,
+    expected_start_ticks: int = 0,
+) -> bool:
+    """The worker started for ``conv_id`` is still alive (cmdline + start_ticks verify ownership)."""
+    return _state.pid_runs_compaction(
+        pid, conv_id, expected_start_ticks=expected_start_ticks, proc_root=proc_root
+    )
 
 
 def compaction_running(conv_id: str, proc_root: Path = Path("/proc")) -> bool:
+    op = _state.active_op(conv_id, proc_root=proc_root, reconcile=True)
+    if op is not None:
+        return True
     try:
-        pid = int(json.loads(running_file(conv_id).read_text(encoding="utf-8")).get("pid") or 0)
+        info = json.loads(running_file(conv_id).read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        ticks = int(info.get("start_ticks") or 0)
     except (OSError, ValueError, TypeError, AttributeError):
         return False
-    return pid > 0 and _pid_runs_compaction(pid, conv_id, proc_root)
+    return pid > 0 and _pid_runs_compaction(pid, conv_id, proc_root, expected_start_ticks=ticks)
 
 
 def _norm(text: str) -> str:
-    return " ".join(str(text or "").split())
+    return _state._norm(text)
 
 
 def _known_prompts(conv_id: str) -> set[str]:
     """Prompts this compaction already carries: its ``resume_prompt`` plus everything queued."""
     known: set[str] = set()
+    op = _state.load_op(conv_id)
+    if isinstance(op, dict) and op.get("resume_prompt"):
+        known.add(_norm(str(op["resume_prompt"])))
     try:
         info = json.loads(running_file(conv_id).read_text(encoding="utf-8"))
         if isinstance(info, dict) and info.get("resume_prompt"):
             known.add(_norm(info["resume_prompt"]))
     except (OSError, ValueError, TypeError):
         pass
-    try:
-        for line in queue_file(conv_id).read_text(encoding="utf-8").splitlines():
-            try:
-                known.add(_norm(json.loads(line).get("text") or ""))
-            except (json.JSONDecodeError, AttributeError):
-                continue
-    except OSError:
-        pass
+    for item in _state.peek_queue(conv_id):
+        known.add(_norm(item.get("text", "")))
     known.discard("")
     return known
 
 
 def enqueue(conv_id: str, text: str, timestamp: float) -> bool:
-    """Queue ``text`` unless this compaction already carries it. Returns True if it was added.
+    """Queue ``text`` atomically unless this compaction already carries it. Returns True if added.
 
     AGY re-fires PreInvocation every ~140 ms with the same ``lastUserInput`` after a terminate
     (2026-11-27: 56 copies of one prompt in 8 s), so the same text must never be queued twice.
     """
-    if _norm(text) in _known_prompts(conv_id):
-        return False
-    f = queue_file(conv_id)
-    f.parent.mkdir(parents=True, exist_ok=True)
-    with f.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"at": timestamp, "text": text}, ensure_ascii=False) + "\n")
-    return True
+    added, _mid = _state.enqueue_message(conv_id, text, timestamp)
+    return added
+
+
+def peek_queue(conv_id: str) -> list[dict]:
+    """Read deduplicated queued prompts in FIFO order without removing them."""
+    return _state.peek_queue(conv_id)
+
+
+def ack_queue(conv_id: str, message_ids: list[str] | set[str]) -> int:
+    """Consume only the messages confirmed delivered after verified relaunch."""
+    return _state.ack_queue(conv_id, message_ids)
 
 
 def drain_queue(conv_id: str) -> list[str]:
     """Prompts that arrived while compacting, oldest first; the file is consumed."""
-    f = queue_file(conv_id)
-    try:
-        lines = f.read_text(encoding="utf-8").splitlines()
-        f.unlink()
-    except OSError:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for line in lines:
-        try:
-            text = str(json.loads(line).get("text") or "").strip()
-        except (json.JSONDecodeError, AttributeError):
-            continue
-        key = _norm(text)
-        if key and key not in seen:  # queues written before the dedupe fix hold repeats
-            seen.add(key)
-            out.append(text)
-    return out
+    return _state.drain_queue_texts(conv_id)
 
 
 _SILENT_REPEATS = 25
@@ -180,7 +175,7 @@ def _bump_repeats(conv_id: str) -> int:
         n = 1
     try:
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(str(n), encoding="utf-8")
+        _paths.atomic_write_text(f, str(n))
     except OSError:
         pass
     return n
@@ -203,13 +198,15 @@ def decide(
     spawn: Callable | None = None,
     now: float | Callable[[], float] | None = None,
     running: Callable[[str], bool] | None = None,
+    proc_root: Path | None = None,
 ) -> dict:
     """Decide si el hook debe terminar el turno y comenzar una compactación.
 
     Solo dispara en la primera invocación del turno (``invocationNum`` 0 o ausente).
     El texto del usuario sale de ``lastUserInput``; el transcript es respaldo.
-    Las excepciones se convierten en ``{}`` para que un fallo del hook no
-    interrumpa AGY.
+    Usa exclusión atómica por sesión (`session_lock`) para que ráfagas concurrentes de
+    hooks produzcan exactamente UNA operación de compactación y UN relanzamiento.
+    Las excepciones se convierten en ``{}`` para que un fallo del hook no interrumpa AGY.
     """
     try:
         active_env = os.environ if env is None else env
@@ -235,84 +232,198 @@ def decide(
         clock_value = now() if callable(now) else now
         timestamp = time.time() if clock_value is None else float(clock_value)
 
-        # A compaction of this conversation is still running: the model must not read the huge
-        # context now. Cut the turn and keep the prompt for the continuation (claude-dash parity).
-        if (running or compaction_running)(conv_id):
-            text = "" if forced else user_input.strip()
-            if text and not enqueue(conv_id, text, timestamp):
-                # Same prompt again: AGY re-firing the hook, not Danny typing. Cut silently, so the
-                # tab is not flooded with one warning line per retry; the worker presses Esc to end
-                # the loop. If it could not (tab outside the dash), AGY only gives up after visible
-                # errors (2026-11-27: ~56 in 8 s), so past _SILENT_REPEATS show the message again.
-                if _bump_repeats(conv_id) <= _SILENT_REPEATS:
-                    return {"terminationBehavior": "terminate"}
-            note = ("tu mensaje queda en cola y se entrega al continuar" if text
-                    else "ya está en curso; no hace falta pedirla otra vez")
-            return {
-                "injectSteps": [{"errorMessage": {"userMessage":
-                                 f"🗜 compactando con NVIDIA: {note}. Esta pestaña se relanza sola."}}],
-                "terminationBehavior": "terminate",
-            }
+        # Acquire per-session lock so concurrent hook invocations serialize cleanly without
+        # blocking other sessions.
+        with _state.session_lock(conv_id):
+            is_running = (running or compaction_running)(conv_id)
+            if is_running:
+                cur_op = _state.load_op(conv_id) or {}
+                cur_op_id = str(cur_op.get("operation_id") or "")
+                text = "" if forced else user_input.strip()
+                if text:
+                    _state.record_cut_prompt(conv_id, text, timestamp)
+                added = False
+                if text:
+                    added, _mid = _state.enqueue_message(conv_id, text, timestamp)
+                if text and not added:
+                    # Same prompt again: AGY re-firing the hook, not Danny typing.
+                    # Cut silently; past _SILENT_REPEATS emit a rate-limited visible error
+                    # (every _SILENT_REPEATS retries, never flooding 34 lines in a row).
+                    n_rep = _bump_repeats(conv_id)
+                    if n_rep <= _SILENT_REPEATS or ((n_rep - (_SILENT_REPEATS + 1)) % _SILENT_REPEATS != 0):
+                        if n_rep in (1, _SILENT_REPEATS):
+                            _state.emit_event(
+                                "request_deduplicated",
+                                session_id=conv_id,
+                                operation_id=cur_op_id,
+                                hook_event="PreInvocation",
+                                reason=f"refire_silent_n={n_rep}",
+                                outcome="deduplicated",
+                                pending_messages=_state.count_queued(conv_id),
+                                ts=timestamp,
+                            )
+                        return {"terminationBehavior": "terminate"}
+                    _state.emit_event(
+                        "request_deduplicated",
+                        session_id=conv_id,
+                        operation_id=cur_op_id,
+                        hook_event="PreInvocation",
+                        reason=f"refire_visible_fallback_n={n_rep}",
+                        outcome="deduplicated_visible",
+                        pending_messages=_state.count_queued(conv_id),
+                        ts=timestamp,
+                    )
+                else:
+                    _state.emit_event(
+                        "request_deduplicated",
+                        session_id=conv_id,
+                        operation_id=cur_op_id,
+                        hook_event="PreInvocation",
+                        reason="queued_new_prompt" if added else "forced_while_running",
+                        outcome="queued" if added else "deduplicated",
+                        pending_messages=_state.count_queued(conv_id),
+                        ts=timestamp,
+                    )
+                note = ("tu mensaje queda en cola y se entrega al continuar" if text
+                        else "ya está en curso; no hace falta pedirla otra vez")
+                return {
+                    "injectSteps": [{"errorMessage": {"userMessage":
+                                     f"🗜 compactando con NVIDIA: {note}. Esta pestaña se relanza sola."}}],
+                    "terminationBehavior": "terminate",
+                }
 
-        marker = _paths.HEARTBEATS_DIR / f"{conv_id}.autocompact"
-        if _recently_compacted(marker, timestamp):
-            return {}
+            marker = _paths.HEARTBEATS_DIR / f"{conv_id}.autocompact"
+            if _recently_compacted(marker, timestamp):
+                return {}
 
-        threshold = int(active_env.get("AGY_DASH_AUTO_COMPACT_TOKENS", "250000"))
-        if threshold <= 0 and not forced:
-            return {}
-        model_name = str(payload.get("modelName") or "")
-        measure_fn = measure or _compact.measure_session_context
-        metrics = measure_fn(
-            conv_id,
-            transcript_path=transcript_path,
-            model_name=model_name,
-        )
-        used_tokens = int(metrics.get("used_tokens") or 0)
-        if not forced and used_tokens < threshold:
-            return {}
+            threshold = int(active_env.get("AGY_DASH_AUTO_COMPACT_TOKENS", "250000"))
+            if threshold <= 0 and not forced:
+                return {}
+            model_name = str(payload.get("modelName") or "")
+            measure_fn = measure or _compact.measure_session_context
+            metrics = measure_fn(
+                conv_id,
+                transcript_path=transcript_path,
+                model_name=model_name,
+            )
+            used_tokens = int(metrics.get("used_tokens") or 0)
+            if not forced and used_tokens < threshold:
+                return {}
 
-        if forced:
-            resume_prompt = command_input[len(_COMPACT_COMMAND) :].strip() or "continúa"
-        else:
-            resume_prompt = user_input.strip() or "continúa"
-        cwd = str(payload.get("cwd") or "").strip()
-        if not cwd:
-            ws_list = payload.get("workspacePaths")
-            if isinstance(ws_list, list) and ws_list:
-                cwd = str(ws_list[0] or "").strip()
-        argv = [
-            sys.executable,
-            str(_paths.SELF_PATH),
-            "self-compact",
-            conv_id,
-            "--hook-cut",
-            "--resume-prompt",
-            resume_prompt,
-        ]
-        if cwd:
-            argv.extend(["--cwd", cwd])
+            if forced:
+                resume_prompt = command_input[len(_COMPACT_COMMAND) :].strip() or "continúa"
+            else:
+                resume_prompt = user_input.strip() or "continúa"
+            cwd = str(payload.get("cwd") or "").strip()
+            if not cwd:
+                ws_list = payload.get("workspacePaths")
+                if isinstance(ws_list, list) and ws_list:
+                    cwd = str(ws_list[0] or "").strip()
+            argv = [
+                sys.executable,
+                str(_paths.SELF_PATH),
+                "self-compact",
+                conv_id,
+                "--hook-cut",
+                "--resume-prompt",
+                resume_prompt,
+            ]
+            if cwd:
+                argv.extend(["--cwd", cwd])
 
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(str(timestamp), encoding="utf-8")
-        try:
-            (_paths.COMPACTED_DIR / f".repeats_{conv_id}").unlink()
-        except OSError:
-            pass
-        try:
-            proc = (spawn or _spawn_detached)(argv)
-            pid = getattr(proc, "pid", 0)
-            if isinstance(pid, int) and pid > 0:
-                rf = running_file(conv_id)
-                rf.parent.mkdir(parents=True, exist_ok=True)
-                rf.write_text(json.dumps({"pid": pid, "at": timestamp, "resume_prompt": resume_prompt},
-                                         ensure_ascii=False), encoding="utf-8")
-        except Exception:
+            op_id = _state.new_operation_id()
+            _state.emit_event(
+                "request_received",
+                session_id=conv_id,
+                operation_id=op_id,
+                handoff_id=conv_id[:8],
+                hook_event="PreInvocation",
+                prev_state="IDLE",
+                new_state="REQUESTED",
+                reason=f"forced={forced} tokens={used_tokens} threshold={threshold}",
+                outcome="accepted",
+                ts=timestamp,
+            )
+
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            _paths.atomic_write_text(marker, str(timestamp))
             try:
-                marker.unlink()
+                (_paths.COMPACTED_DIR / f".repeats_{conv_id}").unlink()
             except OSError:
                 pass
-            raise
+            try:
+                proc = (spawn or _spawn_detached)(argv)
+                pid = getattr(proc, "pid", 0)
+                worker_pid = pid if isinstance(pid, int) and pid > 0 else 0
+                if worker_pid > 0:
+                    if proc_root is not None:
+                        worker_ticks = _procs.proc_start_ticks(worker_pid, proc_root=proc_root)
+                    elif spawn is None:
+                        worker_ticks = _procs.proc_start_ticks(worker_pid)
+                    else:
+                        worker_ticks = 0
+                else:
+                    worker_ticks = 0
+                cut_hashes = [h for h in (_state.prompt_hash(user_input), _state.prompt_hash(resume_prompt)) if h]
+                if worker_pid > 0:
+                    rf = running_file(conv_id)
+                    rf.parent.mkdir(parents=True, exist_ok=True)
+                    _paths.atomic_write_text(
+                        rf,
+                        json.dumps(
+                            {
+                                "pid": worker_pid,
+                                "start_ticks": worker_ticks,
+                                "operation_id": op_id,
+                                "at": timestamp,
+                                "resume_prompt": resume_prompt,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        mode=0o600,
+                    )
+                    _state.save_op(
+                        conv_id,
+                        {
+                            "operation_id": op_id,
+                            "session_id": conv_id,
+                            "state": "REQUESTED",
+                            "trigger": "explicit" if forced else "auto",
+                            "worker_pid": worker_pid,
+                            "worker_start_ticks": worker_ticks,
+                            "resume_prompt": resume_prompt,
+                            "cut_prompt_hashes": cut_hashes,
+                            "last_cut_at": timestamp,
+                            "target_win_id": "",
+                            "target_pane_id": "",
+                            "target_tty": "",
+                            "orig_agy_pid": 0,
+                            "orig_agy_start_ticks": 0,
+                            "handoff_id": conv_id[:8],
+                            "handoff_path": "",
+                            "compactor_calls": 0,
+                            "relaunch_attempts": 0,
+                            "created_at": timestamp,
+                            "updated_at": timestamp,
+                        },
+                    )
+            except Exception:
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+                _state.emit_event(
+                    "request_failed",
+                    session_id=conv_id,
+                    operation_id=op_id,
+                    hook_event="PreInvocation",
+                    prev_state="REQUESTED",
+                    new_state="FAILED",
+                    reason="spawn_failed",
+                    outcome="error",
+                    ts=timestamp,
+                )
+                raise
 
         reason = (
             f"/compactnvidia (contexto {used_tokens} tokens)"

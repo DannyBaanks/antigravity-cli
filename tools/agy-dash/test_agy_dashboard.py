@@ -500,7 +500,7 @@ class AgyDashboardTests(unittest.TestCase):
         here = Path(ad.__file__).resolve().parent  # shim + agy_dash package (split 2026-11-18)
         src = "".join(p.read_text(encoding="utf-8") for p in [here / "agy_dashboard.py", *sorted((here / "agy_dash").glob("*.py"))])
         self.assertNotIn("curses.REPORT_MOUSE_POSITION", src)
-        self.assertIn("handoff.load", src)
+        self.assertIn("[agy-dash:handoff]", src)
 
     def test_context_heartbeat_5min_cooldown_and_ranges(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -791,8 +791,19 @@ class Dashboard:
         msg = ""
         hfile: Path | None = None
         try:
+            from . import compact_state as _cstate
             with self.compact_slots:
-                ok, msg, hfile = _compact.compact_conversation_with_nvapi(target_sess)
+                with _cstate.session_lock(cid):
+                    existing = _cstate.active_op(cid, reconcile=True)
+                    if existing is not None:
+                        ok = False
+                        msg = (
+                            f"Ya hay una compactación activa en curso ({existing.get('operation_id')}) "
+                            f"para '{target_sess.title[:26]}'; espera a que termine."
+                        )
+                        hfile = None
+                    else:
+                        ok, msg, hfile = _compact.compact_conversation_with_nvapi(target_sess)
         except Exception as exc:
             ok = False
             msg = f"❌ Error inesperado en compactación: {exc}"

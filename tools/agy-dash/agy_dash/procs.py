@@ -154,12 +154,116 @@ def proc_age_s(pid: int, proc_root: Path = Path("/proc")) -> float:
         return 0.0
 
 
-def _extract_shell_cmd(argv: list[str]) -> str:
+_MCP_CFG_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[tuple[str, tuple[str, ...]]]]] = {}
+_BUILTIN_NON_BLOCKING_BASES = frozenset({"isymcp-hub", "agy-fast-core"})
+_BUILTIN_MCP_TOKENS = frozenset({"reverseport"})
+
+
+def _mcp_config_paths() -> list[Path]:
+    out = [_paths.HOME / ".gemini" / "config" / "mcp_config.json"]
+    if _paths.ACCOUNTS_DIR.is_dir():
+        try:
+            for p in sorted(_paths.ACCOUNTS_DIR.glob("*/home/.gemini/config/mcp_config.json")):
+                if p not in out:
+                    out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def _load_mcp_server_signatures() -> list[tuple[str, tuple[str, ...]]]:
+    """Return [(command_basename, args_tuple)] for configured stdio MCP servers (mtime-cached)."""
+    cfg_paths = _mcp_config_paths()
+    sig_list: list[tuple[str, int, int]] = []
+    for p in cfg_paths:
+        try:
+            st = p.stat()
+            sig_list.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    sig = tuple(sig_list)
+    cached = _MCP_CFG_CACHE.get("all")
+    if cached and cached[0] == sig:
+        return cached[1]
+    entries: list[tuple[str, tuple[str, ...]]] = []
+    for p_str, _, _ in sig:
+        try:
+            data = json.loads(Path(p_str).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if not isinstance(servers, dict):
+            continue
+        for srv in servers.values():
+            if not isinstance(srv, dict) or srv.get("disabled"):
+                continue
+            cmd = str(srv.get("command") or "").strip()
+            args = tuple(str(a) for a in (srv.get("args") or []) if str(a).strip())
+            if cmd:
+                entries.append((Path(cmd).name, args))
+    _MCP_CFG_CACHE["all"] = (sig, entries)
+    return entries
+
+
+def is_mcp_server_argv(argv: list[str]) -> bool:
+    """True if `argv` is an MCP stdio server / internal AGY helper (not a user background shell)."""
     if not argv:
+        return False
+    base = Path(argv[0]).name
+    if base in _BUILTIN_NON_BLOCKING_BASES:
+        return True
+    # Match configured mcp_config.json stdio servers (e.g. `node .../reverseport mcp`, `isymcp-hub connect`)
+    rest = argv[1:]
+    for cfg_base, cfg_args in _load_mcp_server_signatures():
+        if base == cfg_base:
+            if not cfg_args:
+                return True
+            if len(rest) >= len(cfg_args) and all(
+                rest[i] == cfg_args[i] or Path(rest[i]).name == Path(cfg_args[i]).name
+                for i in range(len(cfg_args))
+            ):
+                return True
+    # Fallback heuristic for node/python-launched MCP stdio servers like `.../reverseport mcp`
+    if len(argv) >= 2:
+        script_base = Path(argv[1]).name.lower()
+        if script_base in _BUILTIN_MCP_TOKENS and ("mcp" in [a.lower() for a in argv[2:]]):
+            return True
+    return False
+
+
+def live_conv_of_pid(pid: int, proc_root: Path = Path("/proc")) -> str:
+    """Read `/proc/<pid>/fd/*` to find the live `presence/<conv_id>.lock` held by an `agy` process."""
+    if not isinstance(pid, int) or pid <= 0:
+        return ""
+    fd_dir = proc_root / str(pid) / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        return ""
+    for fd in entries:
+        try:
+            target = os.readlink(fd)
+        except OSError:
+            continue
+        if target.endswith(".lock") and "/presence/" in target:
+            stem = Path(target).name[:-5]
+            if len(stem) >= 8:
+                return stem
+    return ""
+
+
+def _read_cmdline_argv(pid: int, proc_root: Path = Path("/proc")) -> list[str] | None:
+    try:
+        raw = (proc_root / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def _extract_shell_cmd(argv: list[str]) -> str:
+    if not argv or is_mcp_server_argv(argv):
         return ""
     base = Path(argv[0]).name
-    if base in ("isymcp-hub", "agy-fast-core"):
-        return ""
     if len(argv) >= 3 and base in ("bash", "sh", "zsh") and argv[1] in ("-c", "-lc"):
         return " ".join(argv[2].split())
     return " ".join(" ".join(argv).split())
@@ -175,7 +279,7 @@ def shells_of(
     for item in active_children or []:
         if "(" in item and item.endswith(")"):
             cname, _, rest = item.rpartition("(")
-            if cname in ("isymcp-hub", "agy-fast-core"):
+            if cname in _BUILTIN_NON_BLOCKING_BASES:
                 continue
             try:
                 kpids.add(int(rest[:-1]))
@@ -191,13 +295,8 @@ def shells_of(
                 continue
     out: list[ShellProc] = []
     for kpid in sorted(kpids):
-        try:
-            argv = [
-                a.decode("utf-8", "replace")
-                for a in (proc_root / str(kpid) / "cmdline").read_bytes().split(b"\0")
-                if a
-            ]
-        except OSError:
+        argv = _read_cmdline_argv(kpid, proc_root)
+        if not argv:
             continue
         cmd = _extract_shell_cmd(argv)
         if cmd:
@@ -207,20 +306,34 @@ def shells_of(
 
 
 def has_blocking_children(proc: ProcMemInfo, proc_root: Path = Path("/proc")) -> bool:
-    """True if `proc` has active child processes that are NOT sandbox wrappers or viewers."""
+    """True if `proc` has active child processes that are NOT MCP servers, sandbox wrappers, or viewers."""
     if not proc.active_children:
         return False
     from . import sandbox as _sandbox
     sh = shells_of(proc.pid, proc.active_children, proc_root=proc_root)
-    if not sh:
-        # Fallback if /proc/<kpid>/cmdline is synthetic/missing in unit tests: inspect active_children labels
-        return any(_sandbox.blocks_close(c) for c in proc.active_children)
-    return any(_sandbox.blocks_close(s.command) for s in sh)
+    if sh:
+        return any(_sandbox.blocks_close(s.command) for s in sh)
+    # Only fall back to label inspection for synthetic unit-test children whose /proc/<kpid>/cmdline
+    # does not exist; if a real child PID was read and filtered out as an MCP server, it does NOT block.
+    for item in proc.active_children:
+        if "(" in item and item.endswith(")"):
+            cname, _, rest = item.rpartition("(")
+            if cname in _BUILTIN_NON_BLOCKING_BASES:
+                continue
+            kpid_str = rest[:-1]
+            if kpid_str.isdigit():
+                argv = _read_cmdline_argv(int(kpid_str), proc_root)
+                if argv is not None:
+                    # Live process was readable and already filtered by shells_of (MCP/helper)
+                    continue
+        if _sandbox.blocks_close(item):
+            return True
+    return False
 
 
-def _proc_is_agy(pid: int) -> bool:
+def _proc_is_agy(pid: int, proc_root: Path = Path("/proc")) -> bool:
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = (proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")
     except OSError:
         return False
     # Exact basename: `agy-dash`, `agy-fast-core`, `agy-limited`, `agy_dashboard.py` are NOT agy.
@@ -228,30 +341,37 @@ def _proc_is_agy(pid: int) -> bool:
     return any(Path(a.decode("utf-8", "replace")).name in names for a in argv[:2] if a)
 
 
-def terminate_verified(proc: "ProcMemInfo", *, timeout_s: float = 8.0) -> tuple[bool, str]:
+def terminate_verified(
+    proc: "ProcMemInfo",
+    *,
+    timeout_s: float = 8.0,
+    proc_root: Path = Path("/proc"),
+    kill_fn=None,
+) -> tuple[bool, str]:
     """SIGTERM `proc` only if it is still the same `agy` process the scan saw, then wait until it is gone.
 
     Never kills an ancestor of this process, a recycled PID (start time changed) or a non-agy binary,
     and never escalates to SIGKILL: an agy that ignores SIGTERM is reported, not destroyed."""
     pid = proc.pid
-    if pid <= 1 or is_ancestor_pid(pid):
+    if pid <= 1 or (proc_root == Path("/proc") and is_ancestor_pid(pid)):
         return False, f"PID {pid} es esta misma sesión"
-    cur = proc_start_ticks(pid)
+    cur = proc_start_ticks(pid, proc_root=proc_root)
     if cur == 0:
         return True, f"PID {pid} ya no existía"
     if not proc.start_ticks:
         return False, f"PID {pid}: hora de arranque desconocida en el escaneo; no se toca"
     if cur != proc.start_ticks:
         return False, f"PID {pid} fue reutilizado por otro proceso; no se toca"
-    if not _proc_is_agy(pid):
+    if not _proc_is_agy(pid, proc_root=proc_root):
         return False, f"PID {pid} ya no es agy; no se toca"
+    killer = kill_fn or os.kill
     try:
-        os.kill(pid, signal.SIGTERM)
+        killer(pid, signal.SIGTERM)
     except OSError as e:
         return False, f"PID {pid}: {e}"
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        if proc_start_ticks(pid) != cur:
+        if proc_start_ticks(pid, proc_root=proc_root) != cur:
             return True, f"PID {pid} cerrado"
         time.sleep(0.1)
     return False, f"PID {pid} no terminó en {timeout_s:.0f}s (sigue vivo)"
@@ -279,10 +399,20 @@ def zig_scan() -> tuple[int, dict[str, int], dict[str, list[ProcMemInfo]]]:
                     cid = p.get("conv_id") or ""
                     if not cid:
                         continue
-                    kids = [
-                        c for c in p.get("children", [])
-                        if not c.startswith("agy-fast-core(")
-                    ]
+                    kids: list[str] = []
+                    for c in p.get("children", []):
+                        if c.startswith("agy-fast-core("):
+                            continue
+                        if "(" in c and c.endswith(")"):
+                            cname, _, rest = c.rpartition("(")
+                            if cname in _BUILTIN_NON_BLOCKING_BASES:
+                                continue
+                            kpid_str = rest[:-1]
+                            if kpid_str.isdigit():
+                                kargv = _read_cmdline_argv(int(kpid_str))
+                                if kargv and is_mcp_server_argv(kargv):
+                                    continue
+                        kids.append(c)
                     ppid = int(p.get("ppid", 0))
                     pinfo = ProcMemInfo(
                         pid=int(p["pid"]),

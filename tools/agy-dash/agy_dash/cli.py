@@ -14,6 +14,7 @@ from pathlib import Path
 from . import accounts as _accounts
 from . import autocompact as _autocompact
 from . import compact as _compact
+from . import compact_state as _compact_state
 from . import mirror as _mirror
 from . import paths as _paths
 from . import procs as _procs
@@ -315,10 +316,8 @@ def cmd_wake_stub(args: argparse.Namespace) -> int:
             if cid in reg:
                 del reg[cid]
                 _sessions.save_hibernated_registry(reg)
-            boot_prompt = (
-                f"Contexto compactado de la sesión '{title}' ({cid[:8]}). "
-                f"Lee primero `{hfile}` para retomar el estado exacto sin gastar tokens de historial y confirma que estás listo."
-            )
+            _compact.ensure_handoff_rule_for_slot()
+            boot_prompt = _compact.build_handoff_boot_prompt(title, cid, hfile)
             return _accounts.exec_agy_optimized(["-i", boot_prompt], cwd=cwd, preview_conv=cid, preview_title=title)
         time.sleep(2.0)
         return cmd_wake_stub(args)
@@ -611,7 +610,19 @@ def cmd_compact(args: argparse.Namespace) -> int:
     if getattr(args, "model", ""):
         _compact.save_nvapi_config(model=str(args.model))
 
-    ok, msg, hfile = _compact.compact_conversation_with_nvapi(sel)
+    with _compact_state.session_lock(sel.conversation_id):
+        existing_op = _compact_state.active_op(sel.conversation_id, reconcile=True)
+        if existing_op is not None and int(existing_op.get("worker_pid") or 0) != os.getpid():
+            busy_msg = (
+                f"🗜 Ya hay una compactación activa para '{sel.title}' ({sel.conversation_id[:8]}, "
+                f"op={existing_op.get('operation_id')}, estado={existing_op.get('state')}); solicitud deduplicada."
+            )
+            if getattr(args, "bg_worker", False):
+                _tmuxctl.tmux_cmd("display-message", "-d", "4000", busy_msg)
+            else:
+                print(busy_msg)
+            return 0
+        ok, msg, hfile = _compact.compact_conversation_with_nvapi(sel)
     if getattr(args, "bg_worker", False):
         if ok and hfile is not None:
             if getattr(args, "open", False):
@@ -751,45 +762,163 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
     if getattr(args, "cwd", ""):
         sel.workspace = str(args.cwd)
 
-    win_idx = (getattr(args, "win", "") or "").strip() or _tmuxctl._find_tmux_window_by_conv(sel.conversation_id) or ""
+    win_arg = (getattr(args, "win", "") or "").strip()
+    win_id_arg = (getattr(args, "win_id", "") or "").strip()
+    pane_id_arg = (getattr(args, "pane_id", "") or "").strip()
+    op_id_arg = (getattr(args, "op_id", "") or "").strip()
+
+    # Resolve immutable tmux identity (@N / %M) using @agy_conv_id, expected win_id/pane_id,
+    # AND live process tty/pid fallback (covers tabs from Alt+N or prior compactions).
+    resolved_win = _tmuxctl.resolve_session_window(
+        sel.conversation_id,
+        expected_win_id=win_id_arg or (win_arg if win_arg.startswith("@") else ""),
+        expected_pane_id=pane_id_arg or (win_arg if win_arg.startswith("%") else ""),
+        expected_tty=sel.proc.tty if sel.proc else "",
+        expected_pid=sel.proc.pid if sel.proc else 0,
+    )
+    win_id = win_id_arg or (resolved_win.win_id if resolved_win else "")
+    pane_id = pane_id_arg or (resolved_win.pane_id if resolved_win else "")
+    win_idx = win_arg or (resolved_win.win_idx if resolved_win else "") or _tmuxctl._find_tmux_window_by_conv(sel.conversation_id) or ""
+    target_win_ref = win_id or pane_id or win_idx
+    if resolved_win and not resolved_win.conv_id and resolved_win.win_id.startswith("@"):
+        _tmuxctl.tmux_cmd("set-window-option", "-t", resolved_win.win_id, "@agy_conv_id", sel.conversation_id)
+
+    orig_agy_pid = sel.proc.pid if sel.proc else 0
+    orig_agy_ticks = sel.proc.start_ticks if sel.proc else 0
+
     resume_prompt = str(getattr(args, "resume_prompt", "") or "").strip()
     no_respawn = bool(getattr(args, "no_respawn", False))
 
     if getattr(args, "bg", False) and not getattr(args, "bg_worker", False):
-        _compact._write_compact_status(sel.conversation_id, "running", "Compactando con NVIDIA Nemotron 550B...")
-        self_path = _paths.SELF_PATH
-        worker_cmd = [
-            sys.executable,
-            str(self_path),
-            "self-compact",
-            sel.conversation_id,
-            "--_bg-worker",
-            "--cwd",
-            sel.workspace,
-        ]
-        if win_idx:
-            worker_cmd.extend(["--win", win_idx])
-        worker_cmd.extend(["--wait", str(float(getattr(args, "wait", 900.0) or 900.0))])
-        if resume_prompt:
-            worker_cmd.extend(["--resume-prompt", resume_prompt])
-        if getattr(args, "model", ""):
-            worker_cmd.extend(["--model", str(args.model)])
-        if not getattr(args, "in_place", True):
-            worker_cmd.append("--no-in-place")
-        if no_respawn:
-            worker_cmd.append("--no-respawn")
-        _paths.COMPACTED_DIR.mkdir(parents=True, exist_ok=True)
-        err_log = (_paths.COMPACTED_DIR / ".last_self_compact.log").open("ab")
-        try:
-            subprocess.Popen(
-                worker_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=err_log,
-                stderr=err_log,
-                start_new_session=True,
+        # Idempotency check under per-session lock before spawning a background worker
+        with _compact_state.session_lock(sel.conversation_id):
+            existing_op = _compact_state.active_op(sel.conversation_id, reconcile=True)
+            if existing_op is not None:
+                dup_op_id = str(existing_op.get("operation_id") or "")
+                _compact_state.emit_event(
+                    "request_deduplicated",
+                    session_id=sel.conversation_id,
+                    operation_id=dup_op_id,
+                    win_id=str(existing_op.get("target_win_id") or win_id),
+                    pane_id=str(existing_op.get("target_pane_id") or pane_id),
+                    pid=int(existing_op.get("worker_pid") or 0),
+                    reason="self_compact_bg_already_active",
+                    outcome="deduplicated",
+                )
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "deduplicated": True,
+                            "operation_id": dup_op_id,
+                            "conv_id": sel.conversation_id,
+                            "title": sel.title,
+                            "win_id": existing_op.get("target_win_id") or win_id or None,
+                            "win_idx": win_idx or None,
+                            "in_place": bool(getattr(args, "in_place", True)),
+                            "handoff_target": str(_paths.COMPACTED_DIR / f"{sel.conversation_id[:8]}_handoff.md"),
+                            "message": "Auto-compactación ya está en curso; reutilizando operación activa.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+
+            op_id = op_id_arg or _compact_state.new_operation_id()
+            _compact._write_compact_status(sel.conversation_id, "running", "Compactando con NVIDIA Nemotron 550B...")
+            self_path = _paths.SELF_PATH
+            worker_cmd = [
+                sys.executable,
+                str(self_path),
+                "self-compact",
+                sel.conversation_id,
+                "--_bg-worker",
+                "--op-id",
+                op_id,
+                "--cwd",
+                sel.workspace,
+            ]
+            if win_idx:
+                worker_cmd.extend(["--win", win_idx])
+            if win_id:
+                worker_cmd.extend(["--win-id", win_id])
+            if pane_id:
+                worker_cmd.extend(["--pane-id", pane_id])
+            worker_cmd.extend(["--wait", str(float(getattr(args, "wait", 900.0) or 900.0))])
+            if resume_prompt:
+                worker_cmd.extend(["--resume-prompt", resume_prompt])
+            if getattr(args, "model", ""):
+                worker_cmd.extend(["--model", str(args.model)])
+            if not getattr(args, "in_place", True):
+                worker_cmd.append("--no-in-place")
+            if no_respawn:
+                worker_cmd.append("--no-respawn")
+            _paths.COMPACTED_DIR.mkdir(parents=True, exist_ok=True)
+            err_log = (_paths.COMPACTED_DIR / ".last_self_compact.log").open("ab")
+            try:
+                proc = subprocess.Popen(
+                    worker_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=err_log,
+                    stderr=err_log,
+                    start_new_session=True,
+                )
+            finally:
+                err_log.close()
+            wticks = _procs.proc_start_ticks(proc.pid)
+            now_ts = time.time()
+            _compact_state.save_op(
+                sel.conversation_id,
+                {
+                    "operation_id": op_id,
+                    "session_id": sel.conversation_id,
+                    "state": "REQUESTED",
+                    "trigger": "self_compact_bg",
+                    "worker_pid": proc.pid,
+                    "worker_start_ticks": wticks,
+                    "resume_prompt": resume_prompt,
+                    "cut_prompt_hashes": [_compact_state.prompt_hash(resume_prompt)] if resume_prompt else [],
+                    "target_win_id": win_id,
+                    "target_pane_id": pane_id,
+                    "target_tty": resolved_win.pane_tty if resolved_win else (sel.proc.tty if sel.proc else ""),
+                    "orig_agy_pid": orig_agy_pid,
+                    "orig_agy_start_ticks": orig_agy_ticks,
+                    "handoff_id": sel.conversation_id[:8],
+                    "handoff_path": "",
+                    "compactor_calls": 0,
+                    "relaunch_attempts": 0,
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                },
             )
-        finally:
-            err_log.close()
+            _paths.atomic_write_text(
+                _compact_state.running_file(sel.conversation_id),
+                json.dumps(
+                    {
+                        "pid": proc.pid,
+                        "start_ticks": wticks,
+                        "operation_id": op_id,
+                        "at": now_ts,
+                        "resume_prompt": resume_prompt,
+                    },
+                    ensure_ascii=False,
+                ),
+                mode=0o600,
+            )
+            _compact_state.emit_event(
+                "request_accepted",
+                session_id=sel.conversation_id,
+                operation_id=op_id,
+                win_id=win_id,
+                pane_id=pane_id,
+                pid=proc.pid,
+                generation=wticks,
+                prev_state="IDLE",
+                new_state="REQUESTED",
+                reason="self_compact_bg",
+                outcome="spawned",
+                ts=now_ts,
+            )
         _tmuxctl.tmux_cmd(
             "display-message",
             "-d",
@@ -800,8 +929,10 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "ok": True,
+                    "operation_id": op_id,
                     "conv_id": sel.conversation_id,
                     "title": sel.title,
+                    "win_id": win_id or None,
                     "win_idx": win_idx or None,
                     "in_place": bool(getattr(args, "in_place", True)),
                     "handoff_target": str(_paths.COMPACTED_DIR / f"{sel.conversation_id[:8]}_handoff.md"),
@@ -812,45 +943,203 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
         )
         return 0
 
+    # Foreground / worker execution: claim or adopt the per-session operation atomically
+    my_pid = os.getpid()
+    my_ticks = _procs.proc_start_ticks(my_pid)
+    with _compact_state.session_lock(sel.conversation_id):
+        existing_op = _compact_state.active_op(sel.conversation_id, reconcile=True)
+        if existing_op is not None and int(existing_op.get("worker_pid") or 0) != my_pid:
+            # Another live worker already owns this session's compaction: deduplicate!
+            dup_op_id = str(existing_op.get("operation_id") or "")
+            _compact_state.emit_event(
+                "request_deduplicated",
+                session_id=sel.conversation_id,
+                operation_id=dup_op_id,
+                pid=my_pid,
+                reason=f"owned_by_pid={existing_op.get('worker_pid')}",
+                outcome="deduplicated",
+            )
+            if not getattr(args, "bg_worker", False):
+                print(f"🗜 Ya hay una compactación activa ({dup_op_id}) para {sel.conversation_id[:8]}; omitiendo duplicado.")
+            return 0
+
+        if existing_op is not None:
+            op_id = op_id_arg or str(existing_op.get("operation_id") or _compact_state.new_operation_id())
+            if not win_id:
+                win_id = str(existing_op.get("target_win_id") or "")
+            if not pane_id:
+                pane_id = str(existing_op.get("target_pane_id") or "")
+            if not orig_agy_pid:
+                orig_agy_pid = int(existing_op.get("orig_agy_pid") or 0)
+                orig_agy_ticks = int(existing_op.get("orig_agy_start_ticks") or 0)
+            existing_op.update(
+                {
+                    "operation_id": op_id,
+                    "worker_pid": my_pid,
+                    "worker_start_ticks": my_ticks,
+                    "target_win_id": win_id,
+                    "target_pane_id": pane_id,
+                    "orig_agy_pid": orig_agy_pid,
+                    "orig_agy_start_ticks": orig_agy_ticks,
+                    "updated_at": time.time(),
+                }
+            )
+            _compact_state.save_op(sel.conversation_id, existing_op)
+        else:
+            op_id = op_id_arg or _compact_state.new_operation_id()
+            now_ts = time.time()
+            _compact_state.save_op(
+                sel.conversation_id,
+                {
+                    "operation_id": op_id,
+                    "session_id": sel.conversation_id,
+                    "state": "REQUESTED",
+                    "trigger": "hook" if getattr(args, "hook_cut", False) else "direct",
+                    "worker_pid": my_pid,
+                    "worker_start_ticks": my_ticks,
+                    "resume_prompt": resume_prompt,
+                    "cut_prompt_hashes": [_compact_state.prompt_hash(resume_prompt)] if resume_prompt else [],
+                    "target_win_id": win_id,
+                    "target_pane_id": pane_id,
+                    "target_tty": resolved_win.pane_tty if resolved_win else (sel.proc.tty if sel.proc else ""),
+                    "orig_agy_pid": orig_agy_pid,
+                    "orig_agy_start_ticks": orig_agy_ticks,
+                    "handoff_id": sel.conversation_id[:8],
+                    "handoff_path": "",
+                    "compactor_calls": 0,
+                    "relaunch_attempts": 0,
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                },
+            )
+            _paths.atomic_write_text(
+                _compact_state.running_file(sel.conversation_id),
+                json.dumps(
+                    {
+                        "pid": my_pid,
+                        "start_ticks": my_ticks,
+                        "operation_id": op_id,
+                        "at": now_ts,
+                        "resume_prompt": resume_prompt,
+                    },
+                    ensure_ascii=False,
+                ),
+                mode=0o600,
+            )
+
+    target_win_ref = win_id or pane_id or win_idx
     _compact._write_compact_status(sel.conversation_id, "running", "Llamando a NVIDIA NIM (Nemotron 550B)...")
     hook_cut = bool(getattr(args, "hook_cut", False))
-    if hook_cut:
-        _compact.interrupt_cut_turn(sel.conversation_id, win_idx)
+    _compact_state.transition_op(
+        sel.conversation_id,
+        op_id,
+        "QUIESCING",
+        reason="hook_cut" if hook_cut else "direct",
+        event="quiescing_started",
+    )
+    if hook_cut and target_win_ref:
+        _compact.interrupt_cut_turn(sel.conversation_id, target_win_ref)
     if getattr(args, "model", ""):
         _compact.save_nvapi_config(model=str(args.model))
 
     if getattr(args, "respawn_only", False):
         hfile = _compact.get_vault_handoff(sel.conversation_id)
         if hfile is None:
+            _compact_state.transition_op(
+                sel.conversation_id, op_id, "FAILED", reason="missing_vault_handoff", outcome="error"
+            )
             print(f"No existe handoff en Baúl para '{sel.conversation_id[:8]}'.", file=sys.stderr)
             return 1
         ok, msg = True, f"Reanudando desde Baúl ({hfile.name})"
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "HANDOFF_COMMITTED",
+            reason="respawn_only_from_vault",
+            updates={"handoff_path": str(hfile)},
+            event="handoff_persisted",
+        )
     else:
-        ok, msg, hfile = _compact.compact_conversation_with_nvapi(sel)
+        # Take an immutable byte snapshot of transcript.jsonl at SNAPSHOTTING boundary
+        tpath = _sessions.transcript_path_for(sel.conversation_id)
+        snapshot_bytes: bytes | None = None
+        if tpath.is_file():
+            try:
+                snapshot_bytes = tpath.read_bytes()
+            except OSError:
+                snapshot_bytes = None
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "SNAPSHOTTING",
+            reason=f"bytes={len(snapshot_bytes) if snapshot_bytes is not None else 0}",
+            updates={"snapshot_bytes": len(snapshot_bytes) if snapshot_bytes is not None else 0},
+            event="snapshot_taken",
+        )
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "COMPACTING",
+            reason="calling_nvapi",
+            updates={"compactor_calls": 1},
+            event="compaction_started",
+        )
+        ok, msg, hfile = _compact.compact_conversation_with_nvapi(sel, snapshot_bytes=snapshot_bytes)
     if not ok or hfile is None:
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "FAILED",
+            reason=msg[:160],
+            outcome="error",
+            event="compaction_failed",
+        )
         _compact._write_compact_status(sel.conversation_id, "error", msg)
         _tmuxctl.tmux_cmd("display-message", "-d", "5000", f"❌ {msg}")
         print(msg, file=sys.stderr)
         return 1
 
+    _compact_state.transition_op(
+        sel.conversation_id,
+        op_id,
+        "HANDOFF_COMMITTED",
+        reason="handoff_written_atomic",
+        updates={"handoff_path": str(hfile)},
+        event="handoff_persisted",
+    )
     _compact._write_compact_status(sel.conversation_id, "done", msg, hfile)
     if no_respawn:
+        _compact_state.transition_op(sel.conversation_id, op_id, "READY", reason="no_respawn", event="compaction_completed")
         _tmuxctl.tmux_cmd("display-message", "-d", "4000", f"✅ {msg}")
         if not getattr(args, "bg_worker", False):
             print(f"{msg} · Handoff: {hfile}")
         return 0
 
-    if hook_cut:  # the loop may have restarted while NVIDIA answered; still the old session here
-        _compact.interrupt_cut_turn(sel.conversation_id, win_idx, settle_s=0.0)
-    # Respawning kills the pane: wait until the turn is really over (never cut a reply mid-way).
+    if hook_cut and target_win_ref:  # the loop may have restarted while NVIDIA answered; still the old session here
+        _compact.interrupt_cut_turn(sel.conversation_id, target_win_ref, settle_s=0.0)
+
+    # Respawning kills the pane: wait until the turn is really over (never cut a reply mid-way),
+    # while ignoring trailing USER_INPUT entries that our own PreInvocation hook silently cut.
     wait_s = float(getattr(args, "wait", 900.0) or 900.0)
     deadline = time.time() + wait_s
     quiet_since = 0.0
+    esc_retries = 0
     while time.time() < deadline:
         cur = _sessions.refresh_session(sel.conversation_id)
+        if cur is not None and cur.proc is not None and orig_agy_pid == 0:
+            orig_agy_pid = cur.proc.pid
+            orig_agy_ticks = cur.proc.start_ticks
+        cut_hashes = _compact_state.known_cut_hashes(sel.conversation_id) if hook_cut else None
+        db_running = bool(cur is not None and cur.proc is not None and cur.db_status == "CASCADE_RUN_STATUS_RUNNING")
+        if hook_cut and db_running and target_win_ref and esc_retries < 2:
+            # Retry Esc once or twice if AGY is still stuck in the hook re-fire loop
+            _compact.interrupt_cut_turn(sel.conversation_id, target_win_ref, settle_s=0.0)
+            esc_retries += 1
         busy = cur is not None and cur.proc is not None and (
-            cur.db_status == "CASCADE_RUN_STATUS_RUNNING"
-            or _sessions.is_transcript_turn_active(sel.conversation_id, max_recent_sec=3.0)
+            db_running
+            or _sessions.is_transcript_turn_active(
+                sel.conversation_id, max_recent_sec=3.0, ignored_cut_hashes=cut_hashes
+            )
             or _procs.has_blocking_children(cur.proc)
         )
         if not busy:
@@ -862,11 +1151,25 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
         time.sleep(1.0)
     else:
         msg_busy = f"{msg} · la sesión siguió ocupada {wait_s:.0f}s; handoff en el Baúl, no se cortó el turno"
+        _compact_state.transition_op(
+            sel.conversation_id, op_id, "FAILED", reason="busy_timeout", outcome="deferred"
+        )
         _compact._write_compact_status(sel.conversation_id, "done", msg_busy, hfile)
         _tmuxctl.tmux_cmd("display-message", "-d", "5000", f"⚠ {msg_busy}")
         if not getattr(args, "bg_worker", False):
             print(msg_busy)
         return 2
+
+    # Ensure this operation is still the active generation before relaunching
+    if _compact_state.transition_op(
+        sel.conversation_id,
+        op_id,
+        "RELAUNCHING",
+        reason="session_idle_verified",
+        updates={"relaunch_attempts": 1},
+        event="relaunch_started",
+    ) is None:
+        return 0
 
     if getattr(args, "in_place", True):
         res_msg = _compact.respawn_compacted_session_in_place(
@@ -874,13 +1177,48 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
             hfile,
             resume_prompt=resume_prompt,
             win_idx=win_idx or None,
+            win_id=win_id or None,
+            pane_id=pane_id or None,
+            expected_agy_pid=orig_agy_pid,
+            expected_agy_start_ticks=orig_agy_ticks,
+            op_id=op_id,
+            terminate_old=bool(orig_agy_pid and orig_agy_ticks),
         )
     else:
         res_msg = _compact.open_compacted_session_in_tab(sel, hfile, switch_to=True)
-    _tmuxctl.tmux_cmd("display-message", "-d", "4000", f"✅ {res_msg}")
+
+    relaunch_ok = not res_msg.startswith(("⚠", "🗜 handoff listo"))
+    if relaunch_ok:
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "RESTORING_CONTEXT",
+            reason="relaunch_verified",
+            outcome="ok",
+            event="context_restored",
+        )
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "READY",
+            reason="compaction_complete",
+            outcome="ok",
+            event="compaction_completed",
+        )
+    else:
+        _compact_state.transition_op(
+            sel.conversation_id,
+            op_id,
+            "FAILED",
+            reason=res_msg[:160],
+            outcome="relaunch_failed",
+            event="relaunch_failed",
+        )
+
+    _tmuxctl.tmux_cmd("display-message", "-d", "4000", f"{'✅' if relaunch_ok else '⚠'} {res_msg}")
     if not getattr(args, "bg_worker", False):
         print(f"{msg} · {res_msg}")
-    return 0
+    return 0 if relaunch_ok else 2
 
 
 def cmd_tui(_args: argparse.Namespace) -> int:
@@ -1152,6 +1490,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--resume-prompt", default="", help="Continuation instruction for after compaction")
     p_sc.add_argument("--model", default="", help="Override NVIDIA NIM model")
     p_sc.add_argument("--win", default="", help="Explicit tmux window index to respawn in-place")
+    p_sc.add_argument("--win-id", dest="win_id", default="", help="Immutable tmux window_id (@N) to respawn in-place")
+    p_sc.add_argument("--pane-id", dest="pane_id", default="", help="Immutable tmux pane_id (%M) to respawn in-place")
+    p_sc.add_argument("--op-id", dest="op_id", default="", help="Compaction operation ID for idempotency")
     p_sc.add_argument("--no-in-place", dest="in_place", action="store_false", help="Open a new tab instead of replacing current tab")
     p_sc.add_argument("--no-respawn", action="store_true", help="Compact and write handoff/status without respawning tmux tab")
     p_sc.add_argument("--respawn-only", action="store_true", help="Skip NVAPI call and respawn tmux tab from existing vault handoff")
