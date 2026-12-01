@@ -322,7 +322,12 @@ class InPlaceRelaunchTests(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.root = Path(td.name)
         (self.root / "h.md").write_text("# Handoff fixture\n", encoding="utf-8")
-        for name, val in (("COMPACTED_DIR", self.root / "compacted"), ("SELF_PATH", self.root / "agy_dashboard.py")):
+        for name, val in (
+            ("HOME", self.root / "home"),
+            ("ACCOUNTS_DIR", self.root / "accounts"),
+            ("COMPACTED_DIR", self.root / "compacted"),
+            ("SELF_PATH", self.root / "agy_dashboard.py"),
+        ):
             pt = mock.patch.object(cp._paths, name, val)
             pt.start()
             self.addCleanup(pt.stop)

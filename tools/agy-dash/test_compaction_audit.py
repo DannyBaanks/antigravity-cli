@@ -67,13 +67,19 @@ class _AuditTempMixin:
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
         self.root = Path(self._td.name)
+        self.home = self.root / "home"
+        self.accounts = self.root / "accounts"
         self.compacted = self.root / "compacted"
         self.heartbeats = self.root / "heartbeats"
         self.brain = self.root / "brain"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.accounts.mkdir(parents=True, exist_ok=True)
         self.compacted.mkdir(parents=True, exist_ok=True)
         self.heartbeats.mkdir(parents=True, exist_ok=True)
         self.brain.mkdir(parents=True, exist_ok=True)
         self._patches = [
+            mock.patch.object(paths, "HOME", self.home),
+            mock.patch.object(paths, "ACCOUNTS_DIR", self.accounts),
             mock.patch.object(paths, "COMPACTED_DIR", self.compacted),
             mock.patch.object(paths, "HEARTBEATS_DIR", self.heartbeats),
             mock.patch.object(paths, "BRAIN_DIR", self.brain),
@@ -785,17 +791,46 @@ class CompactionAuditTests(_AuditTempMixin, unittest.TestCase):
         self.assertEqual(meta["model"], "nvidia/nemotron-3-ultra-550b-a55b")
         self.assertEqual(meta["workspace"], str(self.root))
 
-    def test_ensure_handoff_rule_installs_and_is_idempotent(self) -> None:
+    def test_ensure_handoff_rule_prepends_relocates_and_is_idempotent(self) -> None:
         gmd = self.root / "GEMINI.md"
-        gmd.write_text("# Existing rules\n", encoding="utf-8")
+        # Simulate a >25 KB GEMINI.md with the old handoff block stuck at the bottom (truncated by AGY's ~24 KB cap)
+        big_body = "<!-- isymem:setup begin -->\n" + ("x" * 25000) + "\n<!-- isymem:setup end -->\n"
+        gmd.write_text(f"{big_body}\n{cp.HANDOFF_RULE_BLOCK}", encoding="utf-8")
+        os.chmod(gmd, 0o600)
+
         self.assertTrue(cp.ensure_handoff_rule(gmd))
         content = gmd.read_text(encoding="utf-8")
-        self.assertIn(cp.HANDOFF_RULE_BEGIN, content)
+        # Must sit at byte 0 so AGY's ~24 KB truncation can never clip it
+        self.assertTrue(content.startswith(cp.HANDOFF_RULE_BEGIN))
         self.assertIn("[agy-dash:handoff]", content)
         self.assertIn(cp.HANDOFF_RULE_END, content)
-        # Second call is a no-op
-        self.assertFalse(cp.ensure_handoff_rule(gmd))
+        self.assertLess(content.index(cp.HANDOFF_RULE_END), content.index("<!-- isymem:setup begin -->"))
         self.assertEqual(content.count(cp.HANDOFF_RULE_BEGIN), 1)
+        self.assertEqual(os.stat(gmd).st_mode & 0o777, 0o600)
+        # Second call is a strict no-op
+        self.assertFalse(cp.ensure_handoff_rule(gmd))
+
+    def test_ensure_handoff_rule_preserves_symlinks_and_syncs_all_accounts(self) -> None:
+        root_gmd = self.home / ".gemini" / "GEMINI.md"
+        root_gmd.parent.mkdir(parents=True, exist_ok=True)
+        root_gmd.write_text("# Root rules\n", encoding="utf-8")
+
+        slot_a = self.accounts / "danny" / "home" / ".gemini" / "GEMINI.md"
+        slot_a.parent.mkdir(parents=True, exist_ok=True)
+        slot_a.write_text("# Danny rules\n\n" + cp.HANDOFF_RULE_BLOCK, encoding="utf-8")
+
+        slot_link = self.accounts / "maydoni" / "home" / ".gemini" / "GEMINI.md"
+        slot_link.parent.mkdir(parents=True, exist_ok=True)
+        slot_link.symlink_to(root_gmd)
+
+        updated = cp.ensure_handoff_rule_all_accounts(base_home=self.home, accounts_dir=self.accounts)
+        self.assertEqual(len(updated), 2)
+        self.assertTrue(slot_link.is_symlink())
+        self.assertEqual(slot_link.resolve(), root_gmd.resolve())
+        self.assertTrue(root_gmd.read_text(encoding="utf-8").startswith(cp.HANDOFF_RULE_BEGIN))
+        self.assertTrue(slot_a.read_text(encoding="utf-8").startswith(cp.HANDOFF_RULE_BEGIN))
+        # Idempotent on second sweep
+        self.assertEqual(cp.ensure_handoff_rule_all_accounts(base_home=self.home, accounts_dir=self.accounts), [])
 
 
 if __name__ == "__main__":

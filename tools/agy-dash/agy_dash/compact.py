@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 import urllib.error
@@ -292,27 +293,116 @@ HANDOFF_RULE_BLOCK = (
 )
 
 
+_HANDOFF_RULE_RE = re.compile(
+    re.escape(HANDOFF_RULE_BEGIN) + r".*?" + re.escape(HANDOFF_RULE_END) + r"\n?",
+    re.DOTALL,
+)
+
+
 def ensure_handoff_rule(gemini_md_path: Path) -> bool:
-    """Ensure the `agy-dash:handoff` rule block is installed idempotently in a GEMINI.md file.
+    """Ensure the `agy-dash:handoff` rule block sits at the top of a GEMINI.md file.
+
+    Placing it first guarantees it is never cut off by Antigravity's ~24 KB truncation
+    limit on `<RULE[user_global]>` even when later auto-synced blocks (e.g. `isymem`) grow.
+    Follows symlinks so shared slot links are preserved intact.
 
     Returns True if the file was created or updated, False if it was already up to date.
     """
     p = Path(gemini_md_path)
-    existing = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-    if HANDOFF_RULE_BEGIN in existing and HANDOFF_RULE_END in existing:
-        pattern = re.compile(
-            re.escape(HANDOFF_RULE_BEGIN) + r".*?" + re.escape(HANDOFF_RULE_END) + r"\n?",
-            re.DOTALL,
-        )
-        updated = pattern.sub(HANDOFF_RULE_BLOCK, existing, count=1)
-    else:
-        sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
-        updated = existing + sep + HANDOFF_RULE_BLOCK
+    target = p.resolve() if p.is_symlink() else p
+    mode: int | None = None
+    existing = ""
+    if target.is_file():
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            mode = None
+        existing = target.read_text(encoding="utf-8", errors="replace")
+
+    cleaned = _HANDOFF_RULE_RE.sub("", existing)
+    if cleaned != existing:
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    rest = cleaned.strip("\n")
+    updated = f"{HANDOFF_RULE_BLOCK}\n{rest}\n" if rest else HANDOFF_RULE_BLOCK
     if updated == existing:
         return False
-    p.parent.mkdir(parents=True, exist_ok=True)
-    _paths.atomic_write_text(p, updated)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _paths.atomic_write_text(target, updated, mode=mode)
     return True
+
+
+def gemini_md_path_for_slot(
+    slot: str | None = None,
+    *,
+    base_home: Path | None = None,
+    accounts_dir: Path | None = None,
+) -> Path:
+    """Return the `GEMINI.md` path that Antigravity loads for the given account slot."""
+    real_home = base_home or _paths.HOME
+    acct_root = accounts_dir or _paths.ACCOUNTS_DIR
+    clean_slot = (slot or "").strip()
+    if not clean_slot or clean_slot in ("primary", "default"):
+        return real_home / ".gemini" / "GEMINI.md"
+    try:
+        safe_slot = _accounts.validate_slot_name(clean_slot)
+    except ValueError:
+        return real_home / ".gemini" / "GEMINI.md"
+    return acct_root / safe_slot / "home" / ".gemini" / "GEMINI.md"
+
+
+def ensure_handoff_rule_for_slot(
+    slot: str | None = None,
+    *,
+    base_home: Path | None = None,
+    accounts_dir: Path | None = None,
+) -> bool:
+    """Best-effort idempotent sync of the handoff rule at the top of a slot's GEMINI.md."""
+    resolved_slot = slot
+    if not resolved_slot:
+        try:
+            reg = _accounts.load_accounts_registry()
+            resolved_slot = str(reg.get("active_slot") or "primary")
+        except Exception:
+            resolved_slot = "primary"
+    try:
+        return ensure_handoff_rule(
+            gemini_md_path_for_slot(resolved_slot, base_home=base_home, accounts_dir=accounts_dir)
+        )
+    except OSError:
+        return False
+
+
+def ensure_handoff_rule_all_accounts(
+    *,
+    base_home: Path | None = None,
+    accounts_dir: Path | None = None,
+) -> list[Path]:
+    """Ensure the handoff rule sits at the top of root and every isolated account GEMINI.md.
+
+    Deduplicates symlinked targets so shared files are touched once. Returns updated paths.
+    """
+    real_home = base_home or _paths.HOME
+    acct_root = accounts_dir or _paths.ACCOUNTS_DIR
+    candidates: list[Path] = [real_home / ".gemini" / "GEMINI.md"]
+    if acct_root.is_dir():
+        for entry in sorted(acct_root.iterdir()):
+            slot_gmd = entry / "home" / ".gemini" / "GEMINI.md"
+            if slot_gmd.exists() or slot_gmd.is_symlink():
+                candidates.append(slot_gmd)
+
+    seen: set[Path] = set()
+    updated: list[Path] = []
+    for cand in candidates:
+        target = cand.resolve() if cand.is_symlink() else cand
+        if target in seen:
+            continue
+        seen.add(target)
+        try:
+            if ensure_handoff_rule(cand):
+                updated.append(target)
+        except OSError:
+            pass
+    return updated
 
 
 def build_handoff_boot_prompt(
@@ -617,6 +707,7 @@ def open_compacted_session_in_tab(session: _sessions.AgySession, handoff_file: P
     cwd = session.workspace if Path(session.workspace).is_dir() else str(Path.cwd())
     reg = _accounts.load_accounts_registry()
     slot = reg.get("conv_accounts", {}).get(session.conversation_id) or reg.get("active_slot", "primary")
+    ensure_handoff_rule_for_slot(slot)
     adopt_topic(session, topic_from_handoff(handoff_file))
     tab_name = _tmuxctl._short_tab_title(session.title, prefix="🗜")
     _tmuxctl.remember_tab_title(tab_name, session.title)
@@ -1040,6 +1131,7 @@ def respawn_compacted_session_in_place(
     cwd = session.workspace if Path(session.workspace).is_dir() else str(Path.cwd())
     reg = _accounts.load_accounts_registry()
     slot = reg.get("conv_accounts", {}).get(session.conversation_id) or reg.get("active_slot", "primary")
+    ensure_handoff_rule_for_slot(slot)
     adopt_topic(session, topic_from_handoff(handoff_file))
     tab_name = _tmuxctl._short_tab_title(session.title, prefix="🗜")
     _tmuxctl.remember_tab_title(tab_name, session.title)
