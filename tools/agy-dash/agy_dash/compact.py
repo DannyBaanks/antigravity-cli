@@ -413,6 +413,7 @@ def build_handoff_boot_prompt(
     resume_prompt: str = "",
     queued_clause: str = "",
     sandbox_clause: str = "",
+    extra_clause: str = "",
 ) -> str:
     """Build a natural, explicitly-marked local handoff boot prompt without injection-like phrasing."""
     short_id = (conv_id or "")[:8]
@@ -430,6 +431,8 @@ def build_handoff_boot_prompt(
         parts.append(f"\n{queued_clause.strip()}")
     if sandbox_clause and sandbox_clause.strip():
         parts.append(f"\n{sandbox_clause.strip()}")
+    if extra_clause and extra_clause.strip():
+        parts.append(f"\n{extra_clause.strip()}")
     return "\n".join(parts)
 
 
@@ -701,8 +704,25 @@ def continue_prompt(info: dict, resume_prompt: str = "") -> str:
     )
 
 
-def open_compacted_session_in_tab(session: _sessions.AgySession, handoff_file: Path, *, switch_to: bool = True) -> str:
+def open_compacted_session_in_tab(
+    session: _sessions.AgySession,
+    handoff_file: Path,
+    *,
+    switch_to: bool = True,
+    resume_prompt: str = "",
+    extra_clause: str = "",
+    op_id: str = "",
+) -> str:
     """Open a fresh lightweight AGY session tab pre-loaded with the NVAPI compacted handoff."""
+    from . import autocompact as _autocompact
+
+    hf = Path(handoff_file)
+    if not hf.is_file() or hf.stat().st_size == 0:
+        return (
+            f"⚠ handoff no encontrado en disco ({handoff_file}); no se abrió pestaña nueva "
+            f"para preservar el contexto original."
+        )
+
     self_path = _paths.SELF_PATH
     cwd = session.workspace if Path(session.workspace).is_dir() else str(Path.cwd())
     reg = _accounts.load_accounts_registry()
@@ -712,11 +732,15 @@ def open_compacted_session_in_tab(session: _sessions.AgySession, handoff_file: P
     tab_name = _tmuxctl._short_tab_title(session.title, prefix="🗜")
     _tmuxctl.remember_tab_title(tab_name, session.title)
     sbx_clause = _sandbox_clause(session.conversation_id)
+    queued_clause, queued_ids = _peek_queued_clause(session.conversation_id)
     boot_prompt = build_handoff_boot_prompt(
         session.title,
         session.conversation_id,
         handoff_file,
+        resume_prompt=resume_prompt,
+        queued_clause=queued_clause,
         sandbox_clause=sbx_clause,
+        extra_clause=extra_clause,
     )
     cmd = (
         f"exec python3 {_tmuxctl.sh_quote(str(self_path))} run "
@@ -727,7 +751,27 @@ def open_compacted_session_in_tab(session: _sessions.AgySession, handoff_file: P
     if not switch_to:
         args.insert(1, "-d")
     args.append(cmd)
-    _tmuxctl.tmux_cmd(*args)
+    res = _tmuxctl.tmux_cmd(*args)
+    if getattr(res, "returncode", 0) != 0:
+        err = (getattr(res, "stderr", "") or "").strip() or f"rc={getattr(res, 'returncode', '?')}"
+        return (
+            f"⚠ handoff listo en el Baúl, pero falló abrir nueva pestaña ({err}); "
+            f"corre: agy-dash self-compact {session.conversation_id[:8]} --respawn-only"
+        )
+    if op_id:
+        _state.emit_event(
+            "context_restoration_booted",
+            session_id=session.conversation_id,
+            operation_id=op_id,
+            handoff_id=session.conversation_id[:8],
+            prev_state="RELAUNCHING",
+            new_state="RESTORING_CONTEXT",
+            reason="boot_prompt_dispatched_new_tab",
+            outcome="ok",
+            pending_messages=len(queued_ids),
+        )
+    if queued_ids:
+        _autocompact.ack_queue(session.conversation_id, queued_ids)
     return f"🚀 Abierta sesión compactada '{session.title}' en pestaña `{tab_name}` (leyendo {handoff_file.name})."
 
 
