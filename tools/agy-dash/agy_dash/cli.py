@@ -156,7 +156,35 @@ def cmd_live_mirror(args: argparse.Namespace) -> int:
 # CLI Subcommands: status, statusbar, hibernate, wake-stub, open-new-tab
 # ============================================================================
 
+def session_json_row(s: "_sessions.AgySession") -> dict:
+    """Machine-readable row for `agy-dash status --json` (consumed by ISyMCP dash.sessions).
+
+    `tty` is the terminal of the live agy process: callers locate the tmux pane by it to
+    deliver a message. None when the session is not running (SAVED / HIBERNATED).
+    """
+    proc = s.proc
+    tty = proc.tty if proc and proc.tty and proc.tty != "?" else None
+    return {
+        "session_id": s.conversation_id,
+        "state": s.state_label,
+        "title": s.title,
+        "cwd": s.workspace,
+        "pid": proc.pid if proc else None,
+        "tty": tty,
+        "location": s.location_label,
+        "steps": s.step_count,
+        "ram_mb": round(proc.pss_kb / 1024, 1) if proc else 0,
+        "last_modified_ts": s.last_modified_ts or None,
+        "saved_mb": round(s.hibernated_saved_kb / 1024, 1) if s.hibernated else 0,
+    }
+
+
 def cmd_status(_args: argparse.Namespace) -> int:
+    if getattr(_args, "json", False):
+        limit = max(1, int(getattr(_args, "limit", 25) or 25))
+        _, _, sessions = _sessions.load_sessions(limit=limit)
+        print(json.dumps({"sessions": [session_json_row(s) for s in sessions[:limit]]}, ensure_ascii=False, indent=2))
+        return 0
     scan_us, ksm_sys, sessions = _sessions.load_sessions(limit=25)
     live = [s for s in sessions if s.proc is not None]
     hib = [s for s in sessions if s.hibernated]
@@ -1390,6 +1418,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
 
     p_st = sub.add_parser("status", help="Show live RAM, KSM sharing, and session status (via Zig agy-fast-core)")
+    p_st.add_argument("--json", action="store_true", help="Machine-readable session list (id, state, title, cwd, pid, tty)")
+    p_st.add_argument("--limit", type=int, default=25)
     p_st.set_defaults(fn=cmd_status)
 
     p_sb = sub.add_parser("statusbar", help="Compact status string for tmux top bar")
