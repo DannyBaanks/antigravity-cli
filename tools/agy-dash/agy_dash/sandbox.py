@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -148,6 +149,11 @@ def launch(sid: str, command: str, cwd: str, *, sandbox_dir: Path | None = None)
         "status": "starting",
         "log": str(log_file(jid, sdir)),
     }
+    guard = shutil.which("dash-job-scope")
+    if guard and not os.environ.get("TMUX"):
+        owner = subprocess.run([guard, "--foreground-owner", str(os.getpid())], capture_output=True, text=True)
+        if owner.returncode == 0 and owner.stdout.strip():
+            job["terminal_owner"] = owner.stdout.strip()
     save_job(jid, job, sdir)
     runner = [sys.executable, str(_paths.SELF_PATH), "sbx", "_exec", jid]
     setsid = "/usr/bin/setsid" if os.path.exists("/usr/bin/setsid") else ""
@@ -180,9 +186,15 @@ def run_job(jid: str, *, sandbox_dir: Path | None = None) -> int:
     cwd = job.get("cwd") or None
     if cwd and not Path(cwd).is_dir():
         cwd = None
+    command = ["bash", "-c", job["cmd"]]
+    guard = shutil.which("dash-job-scope")
+    if guard and job.get("terminal_owner"):
+        command = [guard, "--owner", job["terminal_owner"], *command]
+    elif guard and os.environ.get("TMUX_PANE"):
+        command.insert(0, guard)
     with open(lf, "ab", buffering=0) as log:
         p = subprocess.Popen(
-            ["bash", "-c", job["cmd"]],
+            command,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=log,
