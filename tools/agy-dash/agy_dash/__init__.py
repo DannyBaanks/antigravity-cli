@@ -69,7 +69,6 @@ OWNER: dict[str, str] = {
 "_context_window_for_model": "compact",
 "_discover_nvapi_nemotron_model": "compact",
 "_dup_kill_ok": "sessions",
-"_ensure_bg_session": "tmuxctl",
 "_ensure_symlink": "accounts",
 "_find_dash_window_idx": "tmuxctl",
 "_find_tmux_window_by_conv": "tmuxctl",

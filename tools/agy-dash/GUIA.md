@@ -48,18 +48,15 @@ $ agy-dash status
   Comandos: `agy-dash` (Dashboard 1 ventana) | `agy-dash hibernate all-idle` | `isymem list`
 ```
 
-### 2. Preparar o abrir el Dashboard de 1 sola ventana (`agy-dash`)
+### 2. Abrir el dashboard en la terminal
 
-```
-$ agy-dash --detach
-Dashboard listo en servidor tmux `agy-dash` (sesión `agy`).
+```sh
+agy-dash
 ```
 
-Para entrar desde tu consola interactiva:
-
-```
-$ agy-dash
-```
+Pulsa `Q` en el panel o cierra la terminal para salir. Al salir de la última
+consola conectada se apagan el servidor tmux del dashboard y sus agentes.
+`agy-dash --detach` permite comprobar si el panel ya está abierto.
 
 ### 3. Hibernar sesiones ociosas a 0 MB de RAM (`agy-dash hibernate all-idle`)
 
@@ -152,7 +149,7 @@ El panel `0:⚡DASH` muestra la lista de sesiones a la izquierda, la **Vista en 
 6. **Protección contra hibernación en medio de un turno (`is_transcript_turn_active`):**
    - Aunque `agy` reporte temporalmente `CASCADE_RUN_STATUS_IDLE` entre llamadas de herramientas (`read_file`, `edit_file`) sin subprocesos `bash`, `agy-dash` inspecciona `transcript.jsonl` (mtime reciente y `tool_calls` pendientes) para mantener la sesión en `RUNNING` y nunca enviarla a la pantalla `💤 SESIÓN EN MODO HIBERNADO`. Auto-hibernate por temporizador está desactivado por defecto (`AGY_IDLE_HIBERNATE_SEC=0`).
 7. **Botón `×` en pestañas (estilo OpenCode) y Selección Freeze-Copy:**
-   - Hacer clic en **`×`** (o clic central) sobre una pestaña cierra **solo el tab visual**: si esa sesión sigue en `RUNNING` o `BG-TASK`, se estaciona viva en la sesión oculta `agy-bg` sin matar el proceso (puedes traerla de vuelta al frente en cualquier momento desde `0:⚡DASH` con `Enter`).
+   - Hacer clic en **`×`** o con el botón central termina el proceso de esa pestaña, incluso si está trabajando. Si cierras un espejo, se cierra la vista y la sesión continúa en su terminal de origen.
    - Arrastrar con el mouse o usar la rueda arriba en cualquier pestaña `agy` entra automáticamente en `copy-mode` (congela el scroll mientras el modelo escribe para que **nunca se corte ni deseleccione lo subrayado**) y `MouseDragEnd1Pane` copia al portapapeles sin limpiar la selección (`Alt+C` activa el mismo modo por teclado; `Alt+S` y `Alt+X` quedan para AGY: board y dismiss del swarm).
    - Al abrir login aislado (`u -> +`), un wrapper `xdg-open` restaura tu `DBUS_SESSION_BUS_ADDRESS` real para abrir el navegador automáticamente y copia la URL OAuth completa en 1 línea al portapapeles (`Ctrl+V`).
 8. **Seguridad al cerrar procesos (auditoría 2026-11-18):**

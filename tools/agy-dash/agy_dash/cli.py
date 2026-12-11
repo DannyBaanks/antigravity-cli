@@ -32,7 +32,7 @@ KEYS_SHEET = [
         ("Alt+H", "hibernar todas las sesiones idle (0 MB)"),
         ("Alt+I", "pestaña ISyMCP (admin ISyMCP)"),
         ("Alt+C", "modo copia (q/Esc sale · Enter/y copia)"),
-        ("clic en ×", "cerrar pestaña (si trabaja, va a agy-bg)"),
+        ("clic en ×", "cerrar la pestaña y su agente"),
         ("clic medio en pestaña", "cerrar esa pestaña"),
         ("clic derecho", "menú de tmux (mover, renombrar…)"),
         ("arrastrar/doble/triple", "copiar selección / palabra / línea"),
@@ -57,7 +57,7 @@ KEYS_SHEET = [
         ("Ctrl+D", "selección múltiple para eliminar varias"),
         ("x", "limpiar duplicados"),
         ("q / Esc / Tab", "volver a la pestaña siguiente"),
-        ("Q", "desconectar (las sesiones siguen vivas)"),
+        ("Q", "salir (la última consola apaga los agentes)"),
     ]),
     ("AGY (dentro de una sesión)", [
         ("Alt+S  /  Alt+X", "board del swarm / ocultar aviso del swarm"),
@@ -1310,7 +1310,11 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
     return 0 if relaunch_ok else 2
 
 
-def cmd_tui(_args: argparse.Namespace) -> int:
+def cmd_tui(args: argparse.Namespace) -> int:
+    if getattr(args, "restore_tabs", False):
+        for session in _sessions.load_sessions(limit=20)[2]:
+            if session.hibernated:
+                _tmuxctl.open_session_in_dashboard_tab(session, switch_to=False, as_stub=True)
     curses.wrapper(_tui.run_curses_tui)
     return 0
 
@@ -1439,34 +1443,25 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     if not shutil.which("tmux"):
         return cmd_tui(args)
 
+    if getattr(args, "detach", False) or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if _tmuxctl.tmux_cmd("has-session", "-t", _paths.TMUX_SESSION, capture=True).returncode == 0:
+            return 0
+        print("Abre agy-dash desde una terminal para iniciar el panel.", file=sys.stderr)
+        return 1
+
     self_path = _paths.SELF_PATH
     _tmuxctl.write_tmux_config(self_path)
-    detach_only = getattr(args, "detach", False) or not sys.stdin.isatty()
-
-    if _paths.TMUX_SOCKET in os.environ.get("TMUX", ""):
+    if _tmuxctl.tmux_cmd("has-session", "-t", _paths.TMUX_SESSION, capture=True).returncode == 0:
         _tmuxctl.ensure_dash_window_zero()
         _tmuxctl.tmux_cmd("source-file", str(_paths.TMUX_CONF))
-        if not detach_only:
-            _tmuxctl._select_dash_window()
-        return 0
-
-    has = _tmuxctl.tmux_cmd("has-session", "-t", _paths.TMUX_SESSION, capture=True)
-    if has.returncode != 0:
-        tui_cmd = f"exec python3 {_tmuxctl.sh_quote(str(self_path))} tui"
-        _tmuxctl.tmux_cmd("new-session", "-d", "-s", _paths.TMUX_SESSION, "-n", "⚡DASH", tui_cmd)
-        for s in _sessions.load_sessions(limit=20)[2]:
-            if s.hibernated:
-                _tmuxctl.open_session_in_dashboard_tab(s, switch_to=False, as_stub=True)
+    if f"/{_paths.TMUX_SOCKET}," in os.environ.get("TMUX", ""):
         _tmuxctl._select_dash_window()
-    else:
-        _tmuxctl.ensure_dash_window_zero()
-        _tmuxctl.tmux_cmd("source-file", str(_paths.TMUX_CONF))
-
-    if detach_only:
-        print(f"Dashboard listo en servidor tmux `{_paths.TMUX_SOCKET}` (sesión `{_paths.TMUX_SESSION}`).")
         return 0
 
-    os.execvp("tmux", ["tmux", "-L", _paths.TMUX_SOCKET, "-f", str(_paths.TMUX_CONF), "attach-session", "-t", _paths.TMUX_SESSION])
+    # new-session -A attaches atomically, including on a cold start.
+    tui_cmd = f"exec python3 {_tmuxctl.sh_quote(str(self_path))} tui --restore-tabs"
+    os.execvp("tmux", ["tmux", "-L", _paths.TMUX_SOCKET, "-f", str(_paths.TMUX_CONF),
+                       "new-session", "-A", "-s", _paths.TMUX_SESSION, "-n", "⚡DASH", tui_cmd])
     return 0
 
 
@@ -1475,7 +1470,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="agy-dash",
         description="Hybrid Zig+Python Single-Window Command Center & RAM Optimizer for AGY",
     )
-    ap.add_argument("--detach", action="store_true", help="Ensure dashboard session without attaching")
+    ap.add_argument("--detach", action="store_true", help="Comprobar si el dashboard ya está abierto")
     sub = ap.add_subparsers(dest="cmd")
 
     p_st = sub.add_parser("status", help="Show live RAM, KSM sharing, and session status (via Zig agy-fast-core)")
@@ -1491,6 +1486,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hib.set_defaults(fn=cmd_hibernate)
 
     p_tui = sub.add_parser("tui", help="Run the interactive curses Command Center panel")
+    p_tui.add_argument("--restore-tabs", action="store_true", help=argparse.SUPPRESS)
     p_tui.set_defaults(fn=cmd_tui)
 
     p_mir = sub.add_parser("mirror", help="Open real-time <3MB Zig tail live mirror for a conversation")
@@ -1510,7 +1506,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--account", default="")
     p_new.set_defaults(fn=cmd_open_new_tab)
 
-    p_ct = sub.add_parser("close-tab", help="Safely close tab `×` (parks active RUNNING/BG-TASK tabs in agy-bg)")
+    p_ct = sub.add_parser("close-tab", help="Close the selected tab and its running agent")
     p_ct.add_argument("window_index")
     p_ct.set_defaults(fn=cmd_close_tab)
 

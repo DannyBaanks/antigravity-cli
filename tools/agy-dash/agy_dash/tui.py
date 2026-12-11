@@ -1460,7 +1460,7 @@ class Dashboard:
             ("K", "clave NVIDIA"),
             ("m / M", "memoria compartida · ranking de modelos"),
             ("r", "actualizar"),
-            ("Q", "desconectar el cliente tmux (las pestañas siguen vivas)"),
+            ("Q", "salir (la última consola apaga las pestañas)"),
             ("↑↓ / j k", "mover (ratón: clic y rueda)"),
             ("q / Esc / Tab", "siguiente ventana tmux"),
         ),
