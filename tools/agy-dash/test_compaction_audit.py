@@ -832,6 +832,171 @@ class CompactionAuditTests(_AuditTempMixin, unittest.TestCase):
         # Idempotent on second sweep
         self.assertEqual(cp.ensure_handoff_rule_all_accounts(base_home=self.home, accounts_dir=self.accounts), [])
 
+    # ------------------------------------------------------------------
+    # Blocking background children with idle turn -> fallback to new tab
+    # ------------------------------------------------------------------
+    def test_blocking_children_idle_turn_falls_back_to_new_tab_preserving_original(self) -> None:
+        cid = "6b8b4e4f-a166-464e-9b75-0a2016832b33"
+        self._write_transcript(
+            cid,
+            [
+                {"type": "USER_INPUT", "status": "DONE", "content": "Esperando 16 mutantes"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Corriendo negative_controls_phase6.py"},
+            ],
+        )
+        proc = procs.ProcMemInfo(
+            pid=2657060,
+            start_ticks=13232288,
+            tty="/dev/pts/5",
+            active_children=["python3(2701547)"],
+        )
+        sess = sessions.AgySession(
+            cid, "Decimalbolge Phase VI", "", 1, "", str(self.root), "CASCADE_RUN_STATUS_IDLE", False,
+            proc=proc,
+        )
+        ac.enqueue(cid, "también revisa DEC-77 al terminar", 100.0)
+
+        tmux_calls: list[tuple] = []
+
+        def fake_tmux(*args, **kwargs):
+            tmux_calls.append(args)
+            if args and args[0] == "list-windows":
+                return subprocess.CompletedProcess(
+                    args, 0, f"@48|%48|1|Decimalbolge|{cid}|0|/dev/pts/5\n", ""
+                )
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        orig_compact = cp.compact_conversation_with_nvapi
+
+        def wrapped_compact(s, **kw):
+            kw["opener"] = _mock_nvapi_opener()
+            return orig_compact(s, **kw)
+
+        args = argparse.Namespace(
+            target=cid,
+            cwd=str(self.root),
+            win="",
+            win_id="@48",
+            pane_id="%48",
+            op_id="",
+            resume_prompt="COTNINUA",
+            model="",
+            wait=60.0,
+            child_grace=0.0,
+            bg=False,
+            bg_worker=False,
+            hook_cut=True,
+            in_place=True,
+            no_respawn=False,
+            respawn_only=False,
+        )
+
+        fake_shells = [procs.ShellProc(2701547, 4600.0, "python3 tests/negative_controls_phase6.py")]
+        with mock.patch.object(cli._sessions, "load_sessions", return_value=(100, {}, [sess])), \
+             mock.patch.object(cli._sessions, "refresh_session", return_value=sess), \
+             mock.patch.object(cli._sessions, "is_transcript_turn_active", return_value=False), \
+             mock.patch.object(cli._procs, "has_blocking_children", return_value=True), \
+             mock.patch.object(cli._procs, "shells_of", return_value=fake_shells), \
+             mock.patch.object(cli._tmuxctl, "tmux_cmd", side_effect=fake_tmux), \
+             mock.patch.object(cli._compact, "interrupt_cut_turn", return_value=True), \
+             mock.patch.object(cli._compact, "compact_conversation_with_nvapi", side_effect=wrapped_compact), \
+             mock.patch("time.sleep", return_value=None):
+            rc = cli.cmd_self_compact(args)
+
+        self.assertEqual(rc, 0)
+        # MUST NOT respawn or kill the original pane with running background children
+        self.assertFalse(any(c[0] in ("respawn-pane", "kill-window", "kill-pane") for c in tmux_calls))
+        new_wins = [c for c in tmux_calls if c[0] == "new-window"]
+        self.assertEqual(len(new_wins), 1)
+        launched_cmd = new_wins[0][-1]
+        self.assertIn("COTNINUA", launched_cmd)
+        self.assertIn("negative_controls_phase6.py", launched_cmd)
+        self.assertIn("DEC-77", launched_cmd)
+        # Queued messages must be acknowledged after verified new-window launch
+        self.assertEqual(ac.peek_queue(cid), [])
+        op = cs.load_op(cid)
+        self.assertIsNotNone(op)
+        self.assertEqual(op["state"], "READY")
+        self.assertEqual(op["reason"], "compaction_complete_new_tab")
+
+    def test_active_turn_with_blocking_children_waits_instead_of_duplicating_tab(self) -> None:
+        cid = "7c9c5f5a-a166-464e-9b75-0a2016832b44"
+        self._write_transcript(
+            cid,
+            [
+                {"type": "USER_INPUT", "status": "DONE", "content": "corre tests"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "ejecutando"},
+            ],
+        )
+        proc = procs.ProcMemInfo(pid=3001, start_ticks=999, tty="/dev/pts/8", active_children=["python3(3002)"])
+        sess_busy = sessions.AgySession(
+            cid, "Active Turn", "", 2, "", str(self.root), "CASCADE_RUN_STATUS_RUNNING", False,
+            proc=proc,
+        )
+        args = argparse.Namespace(
+            target=cid,
+            cwd=str(self.root),
+            win="",
+            win_id="@50",
+            pane_id="%50",
+            op_id="",
+            resume_prompt="sigue",
+            model="",
+            wait=0.05,
+            child_grace=0.0,
+            bg=False,
+            bg_worker=False,
+            hook_cut=False,
+            in_place=True,
+            no_respawn=False,
+            respawn_only=False,
+        )
+        tmux_calls: list[tuple] = []
+
+        def fake_tmux(*a, **kw):
+            tmux_calls.append(a)
+            return subprocess.CompletedProcess(a, 0, "", "")
+
+        orig_compact = cp.compact_conversation_with_nvapi
+
+        def wrapped_compact(s, **kw):
+            kw["opener"] = _mock_nvapi_opener()
+            return orig_compact(s, **kw)
+
+        with mock.patch.object(cli._sessions, "load_sessions", return_value=(100, {}, [sess_busy])), \
+             mock.patch.object(cli._sessions, "refresh_session", return_value=sess_busy), \
+             mock.patch.object(cli._sessions, "is_transcript_turn_active", return_value=False), \
+             mock.patch.object(cli._procs, "has_blocking_children", return_value=True), \
+             mock.patch.object(cli._tmuxctl, "tmux_cmd", side_effect=fake_tmux), \
+             mock.patch.object(cli._compact, "compact_conversation_with_nvapi", side_effect=wrapped_compact):
+            rc = cli.cmd_self_compact(args)
+
+        # Because the LLM turn itself is RUNNING, it must NOT open a duplicate tab; it defers cleanly
+        self.assertEqual(rc, 2)
+        self.assertFalse(any(c[0] in ("new-window", "respawn-pane") for c in tmux_calls))
+        op = cs.load_op(cid)
+        self.assertIsNotNone(op)
+        self.assertEqual(op["state"], "FAILED")
+        self.assertEqual(op["reason"], "busy_timeout")
+
+    def test_open_compacted_session_in_tab_failure_preserves_queued_messages(self) -> None:
+        cid = "bbbbbbbb-0000-0000-0000-000000000099"
+        hfile = self.compacted / f"{cid[:8]}_handoff.md"
+        hfile.write_text("# Vault handoff\n- **Tema:** Fallo tmux\n", encoding="utf-8")
+        sess = sessions.AgySession(cid, "Fail Tab", "", 5, "", str(self.root), "", False)
+        ac.enqueue(cid, "no perder este mensaje", 200.0)
+
+        def fail_tmux(*args, **kwargs):
+            return subprocess.CompletedProcess(args, 1, "", "can't find session: agy")
+
+        with mock.patch.object(tmuxctl, "tmux_cmd", side_effect=fail_tmux):
+            msg = cp.open_compacted_session_in_tab(sess, hfile, switch_to=True, resume_prompt="seguir")
+
+        self.assertTrue(msg.startswith("⚠"))
+        queued = ac.peek_queue(cid)
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["text"], "no perder este mensaje")
+
 
 if __name__ == "__main__":
     unittest.main()

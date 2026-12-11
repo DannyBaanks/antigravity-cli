@@ -1148,9 +1148,17 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
 
     # Respawning kills the pane: wait until the turn is really over (never cut a reply mid-way),
     # while ignoring trailing USER_INPUT entries that our own PreInvocation hook silently cut.
+    # If the LLM turn is already idle and only long-running background child processes block
+    # in-place replacement past ``child_grace_s``, preserve the original tab so those children
+    # keep running and open the compacted continuation in a new tab instead of hanging 900s.
     wait_s = float(getattr(args, "wait", 900.0) or 900.0)
+    raw_child_grace = getattr(args, "child_grace", None)
+    child_grace_s = float(10.0 if raw_child_grace is None else raw_child_grace)
     deadline = time.time() + wait_s
     quiet_since = 0.0
+    children_only_since = 0.0
+    fallback_new_tab = False
+    blocking_children_desc: list[str] = []
     esc_retries = 0
     while time.time() < deadline:
         cur = _sessions.refresh_session(sel.conversation_id)
@@ -1163,19 +1171,46 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
             # Retry Esc once or twice if AGY is still stuck in the hook re-fire loop
             _compact.interrupt_cut_turn(sel.conversation_id, target_win_ref, settle_s=0.0)
             esc_retries += 1
-        busy = cur is not None and cur.proc is not None and (
-            db_running
-            or _sessions.is_transcript_turn_active(
-                sel.conversation_id, max_recent_sec=3.0, ignored_cut_hashes=cut_hashes
+        turn_active = bool(
+            cur is not None
+            and cur.proc is not None
+            and (
+                db_running
+                or _sessions.is_transcript_turn_active(
+                    sel.conversation_id, max_recent_sec=3.0, ignored_cut_hashes=cut_hashes
+                )
             )
-            or _procs.has_blocking_children(cur.proc)
         )
+        children_blocking = bool(
+            cur is not None and cur.proc is not None and _procs.has_blocking_children(cur.proc)
+        )
+        busy = turn_active or children_blocking
         if not busy:
+            children_only_since = 0.0
             quiet_since = quiet_since or time.time()
             if time.time() - quiet_since >= 3.0:
                 break
+        elif (
+            not turn_active
+            and children_blocking
+            and getattr(args, "in_place", True)
+            and target_win_ref
+        ):
+            quiet_since = 0.0
+            now_loop = time.time()
+            children_only_since = children_only_since or now_loop
+            if now_loop - children_only_since >= child_grace_s:
+                fallback_new_tab = True
+                if cur is not None and cur.proc is not None:
+                    sh = _procs.shells_of(cur.proc.pid, cur.proc.active_children)
+                    if sh:
+                        blocking_children_desc = [f"PID {s.pid}: {s.command[:140]}" for s in sh[:4]]
+                    else:
+                        blocking_children_desc = list(cur.proc.active_children[:4])
+                break
         else:
             quiet_since = 0.0
+            children_only_since = 0.0
         time.sleep(1.0)
     else:
         msg_busy = f"{msg} · la sesión siguió ocupada {wait_s:.0f}s; handoff en el Baúl, no se cortó el turno"
@@ -1189,17 +1224,37 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
         return 2
 
     # Ensure this operation is still the active generation before relaunching
+    relaunch_reason = (
+        "blocking_children_fallback_new_tab" if fallback_new_tab else "session_idle_verified"
+    )
     if _compact_state.transition_op(
         sel.conversation_id,
         op_id,
         "RELAUNCHING",
-        reason="session_idle_verified",
+        reason=relaunch_reason,
         updates={"relaunch_attempts": 1},
         event="relaunch_started",
     ) is None:
         return 0
 
-    if getattr(args, "in_place", True):
+    if fallback_new_tab:
+        children_summary = "; ".join(blocking_children_desc) if blocking_children_desc else "proceso(s) en 2º plano"
+        extra_clause = (
+            "Nota de continuidad: la pestaña original se conservó abierta para no interrumpir "
+            f"tareas en 2º plano que siguen corriendo ({children_summary}). "
+            "No las relances; verifica su estado en disco/procesos cuando corresponda."
+        )
+        res_msg = _compact.open_compacted_session_in_tab(
+            sel,
+            hfile,
+            switch_to=True,
+            resume_prompt=resume_prompt,
+            extra_clause=extra_clause,
+            op_id=op_id,
+        )
+        if not res_msg.startswith(("⚠", "🗜 handoff listo")):
+            res_msg = f"{res_msg} (pestaña original conservada por tarea en 2º plano)"
+    elif getattr(args, "in_place", True):
         res_msg = _compact.respawn_compacted_session_in_place(
             sel,
             hfile,
@@ -1213,7 +1268,13 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
             terminate_old=bool(orig_agy_pid and orig_agy_ticks),
         )
     else:
-        res_msg = _compact.open_compacted_session_in_tab(sel, hfile, switch_to=True)
+        res_msg = _compact.open_compacted_session_in_tab(
+            sel,
+            hfile,
+            switch_to=True,
+            resume_prompt=resume_prompt,
+            op_id=op_id,
+        )
 
     relaunch_ok = not res_msg.startswith(("⚠", "🗜 handoff listo"))
     if relaunch_ok:
@@ -1221,7 +1282,7 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
             sel.conversation_id,
             op_id,
             "RESTORING_CONTEXT",
-            reason="relaunch_verified",
+            reason="relaunch_new_tab_blocking_children" if fallback_new_tab else "relaunch_verified",
             outcome="ok",
             event="context_restored",
         )
@@ -1229,7 +1290,7 @@ def cmd_self_compact(args: argparse.Namespace) -> int:
             sel.conversation_id,
             op_id,
             "READY",
-            reason="compaction_complete",
+            reason="compaction_complete_new_tab" if fallback_new_tab else "compaction_complete",
             outcome="ok",
             event="compaction_completed",
         )
@@ -1527,6 +1588,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--no-respawn", action="store_true", help="Compact and write handoff/status without respawning tmux tab")
     p_sc.add_argument("--respawn-only", action="store_true", help="Skip NVAPI call and respawn tmux tab from existing vault handoff")
     p_sc.add_argument("--wait", type=float, default=900.0, help="Max seconds waiting for the turn to end before respawn")
+    p_sc.add_argument("--child-grace", type=float, default=10.0, help="Seconds to wait for idle-turn blocking children before opening a new tab")
     p_sc.add_argument("--hook-cut", action="store_true",
                       help="Started by the PreInvocation hook: press Esc on the cut turn so AGY stops re-firing")
     p_sc.add_argument("--bg", action="store_true", help="Run detached in background")
